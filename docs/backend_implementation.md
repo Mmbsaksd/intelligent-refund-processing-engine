@@ -58,6 +58,74 @@ The AI agent is intentionally denied access to approval decisions, policy ingest
 
 The policy query and ingestion endpoints require Neo4j, an OpenAI or Gemini key, and the embedding dependencies. They load these services on demand and return HTTP 503 when configuration or the external knowledge service is unavailable.
 
+## Connecting an AI agent
+
+The backend exposes two ways for an agent to use refund capabilities:
+
+- **HTTP integration:** a separately hosted agent authenticates to the REST API
+  and calls the routes below. This is the preferred option when the agent runs
+  outside this repository.
+- **In-process tools:** a LangChain agent running in the backend environment can
+  register `backend_tools` from `tools.backend_tools`. Its runtime must have
+  `src/api` on `PYTHONPATH`; these tools call the same backend services as the
+  REST routes.
+
+The policy query endpoint is wired to `PolicyKnowledgeService`, which invokes
+the `RetrievalPipeline`. That pipeline applies input checks, hybrid Neo4j
+vector/full-text retrieval, citation-aware response validation, and source-path
+sanitization before returning an advisory answer.
+
+### Prepare and retrieve policy
+
+1. Start Neo4j and configure `NEO4J_PASSWORD` plus an `OPENAI_API_KEY` or
+   `GEMINI_API_KEY`. Install the `embeddings` extra so the local embedding model
+   is available.
+2. Obtain a bearer token from `POST /api/v1/auth/token` using the
+   `application/x-www-form-urlencoded` fields `username` and `password`.
+3. An `OPS_MANAGER` or `COMPLIANCE_OFFICER` uploads an approved policy file to
+   `POST /api/v1/policies/ingest` as multipart field `file`. The API validates
+   the supported type and size, stores a generated server-side filename, and
+   synchronously runs `IngestionPipeline` to index the document in Neo4j.
+   The same trusted operator can use the `ingest-policies` CLI for controlled
+   bulk ingestion.
+4. An authenticated AI service calls
+   `POST /api/v1/agent/policy/query` with JSON such as:
+
+   ```json
+   {
+     "query": "What is the refund window for a P04 merchant payment?",
+     "top_k": 5
+   }
+   ```
+
+   The response contains `status`, `answer`, `sources`, and `advisory`. The
+   `search_refund_policy` LangChain tool uses this same retrieval service.
+   Treat `insufficient_evidence` or a blocked/clarification status as a reason
+   to abstain or ask for help; policy text is not an approval.
+
+For example, from PowerShell an operator can upload a policy document with
+`curl.exe` after obtaining a staff token:
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8000/api/v1/policies/ingest" `
+  -H "Authorization: Bearer $opsToken" `
+  -F "file=@C:\path\to\approved-policy.pdf"
+```
+
+### Refund decision handoff
+
+For a refund request, the agent tools support payment/customer lookup, duplicate
+case checks, evidence checks, case creation, deterministic guardrail validation,
+policy search, and saving a decision proposal. An HTTP-based agent can use the
+corresponding `/api/v1` routes instead. The backend re-runs deterministic rules
+when saving a proposal; the LLM must not decide eligibility on its own.
+
+An `APPROVE` proposal is not a completed refund. The AI role has no approval or
+execution tool and receives `403 Forbidden` from human approval and refund
+execution routes. Authorized staff must complete any required approval tiers
+and separately execute eligible cases. The policy ingestion route is also
+staff-only; do not expose it as an AI tool.
+
 ## Evidence and execution boundaries
 
 Evidence uploads are size-limited and stored under generated safe filenames. Text-based PDFs are checked for a payment identifier, amount, and paid/settled status. PNG evidence is stored but remains unverified because OCR is not configured; the service fails closed rather than treating an image as verified.

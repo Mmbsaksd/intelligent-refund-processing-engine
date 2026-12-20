@@ -28,6 +28,8 @@ This imports payment and derived customer records and stores the companion decis
 
 The AI agent can use `tools.backend_tools.backend_tools` for customer/payment lookup, evidence checks, policy retrieval with citations, case creation, guardrail validation, and decision proposals. The API also exposes `POST /api/v1/agent/policy/query` for the AI service and authorized operations/compliance staff. `POST /api/v1/policies/ingest` accepts one PDF, DOCX, XLSX, or XLSM file up to 25 MB, stores it under a generated name in `data/policies`, and is restricted to `OPS_MANAGER` and `COMPLIANCE_OFFICER`; agents cannot ingest policy documents. Policy answers are advisory and do not replace deterministic guardrails. Refund execution and human approvals remain restricted to authorized staff; the agent has no payout or approval tool.
 
+For the concrete REST and LangChain wiring sequence, see [Connecting an AI agent](docs/backend_implementation.md#connecting-an-ai-agent).
+
 Policy query and ingestion require reachable Neo4j, an LLM API key, and the local embedding dependencies installed above. These services load lazily; if they are not configured, the policy endpoints return HTTP 503 while the refund API remains available.
 
 Run backend tests from the repository root with `python -m pytest -q`.
