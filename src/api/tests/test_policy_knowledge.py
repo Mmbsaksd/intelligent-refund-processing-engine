@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from endpoints import policy_knowledge
 from main import app
 from services.policy_knowledge_service import PolicyKnowledgeService
+from src.retrieval.schemas import RetrievalResponse, RetrievalStatus
 from tools.backend_tools import backend_tools, search_refund_policy
 
 
@@ -30,8 +31,9 @@ def test_ai_agent_can_query_policy_with_sources(monkeypatch):
         PolicyKnowledgeService,
         "query",
         staticmethod(
-            lambda query, top_k: {
+            lambda query, top_k, authorization_context=None: {
                 "answer": "Eligible within the policy window [S1].",
+                "status": "answered",
                 "sources": [{"chunk_id": "chunk-1", "source_name": "policy.pdf"}],
             }
         ),
@@ -47,6 +49,7 @@ def test_ai_agent_can_query_policy_with_sources(monkeypatch):
     assert response.status_code == 200, response.text
     assert response.json() == {
         "answer": "Eligible within the policy window [S1].",
+        "status": "answered",
         "sources": [{"chunk_id": "chunk-1", "source_name": "policy.pdf"}],
         "advisory": True,
     }
@@ -146,8 +149,9 @@ def test_agent_tools_expose_policy_search_but_not_policy_ingestion(monkeypatch):
         PolicyKnowledgeService,
         "query",
         staticmethod(
-            lambda query, top_k: {
+            lambda query, top_k, authorization_context=None: {
                 "answer": "See source [S1].",
+                "status": "answered",
                 "sources": [{"chunk_id": "chunk-2"}],
             }
         ),
@@ -156,6 +160,7 @@ def test_agent_tools_expose_policy_search_but_not_policy_ingestion(monkeypatch):
     assert search_refund_policy.invoke({"query": "refund timeline"}) == {
         "ok": True,
         "answer": "See source [S1].",
+        "status": "answered",
         "sources": [{"chunk_id": "chunk-2"}],
         "advisory": True,
     }
@@ -164,33 +169,42 @@ def test_agent_tools_expose_policy_search_but_not_policy_ingestion(monkeypatch):
 
 
 def test_policy_query_removes_server_local_paths(monkeypatch):
-    class FakeRetriever:
+    class FakePipeline:
         closed = False
 
-        def answer(self, query, top_k):
-            return {
-                "answer": "See source [S1].",
-                "sources": [
+        def execute(self, request):
+            assert request.query == "policy query"
+            assert request.top_k == 2
+            assert request.authorization_context == {"role": "OPS_MAKER"}
+            return RetrievalResponse(
+                status=RetrievalStatus.ANSWERED,
+                answer="See source [S1].",
+                sources=[
                     {
                         "chunk_id": "chunk-3",
                         "source_path": "C:/private/data/policies/policy.pdf",
                     }
                 ],
-            }
+            )
 
         def close(self):
             self.closed = True
 
-    retriever = FakeRetriever()
+    pipeline = FakePipeline()
     monkeypatch.setattr(
-        "src.retrieval.hybrid_retriever.HybridRetriever",
-        lambda: retriever,
+        "services.policy_knowledge_service.RetrievalPipeline",
+        lambda: pipeline,
     )
 
-    result = PolicyKnowledgeService.query("policy query", 2)
+    result = PolicyKnowledgeService.query(
+        "policy query",
+        2,
+        authorization_context={"role": "OPS_MAKER"},
+    )
 
     assert result == {
+        "status": "answered",
         "answer": "See source [S1].",
         "sources": [{"chunk_id": "chunk-3"}],
     }
-    assert retriever.closed is True
+    assert pipeline.closed is True

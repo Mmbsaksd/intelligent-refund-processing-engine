@@ -20,14 +20,14 @@ class FakeSession:
     def __exit__(self, *args: object) -> None:
         return None
 
-    def run(self, query: str, **parameters: Any) -> list[FakeRecord]:
-        self.calls.append((query, parameters))
-        if "db.index.vector.queryNodes" in query:
+    def run(self, cypher: str, **parameters: Any) -> list[FakeRecord]:
+        self.calls.append((cypher, parameters))
+        if "db.index.vector.queryNodes" in cypher:
             return [
                 FakeRecord(chunk_id="chunk-1", score=0.1),
                 FakeRecord(chunk_id="chunk-2", score=0.99),
             ]
-        if "db.index.fulltext.queryNodes" in query:
+        if "db.index.fulltext.queryNodes" in cypher:
             return [FakeRecord(chunk_id="chunk-1", score=0.2)]
         return [
             FakeRecord(

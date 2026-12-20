@@ -6,6 +6,7 @@ from typing import Any
 from ..ingestion.embeddings import get_embeddings
 from ..knowledge_graph.store import Neo4jKnowledgeStore
 from .answerer import RefundAnswerModel
+from .context_builder import format_source
 from .graph_retriever import GraphRetriever
 
 VECTOR_SEARCH_QUERY = """
@@ -15,7 +16,11 @@ RETURN node.chunk_id AS chunk_id, score
 """
 
 FULLTEXT_SEARCH_QUERY = """
-CALL db.index.fulltext.queryNodes('chunk_text', $fulltext_query, {limit: $limit})
+CALL db.index.fulltext.queryNodes(
+    'chunk_text',
+    $fulltext_query,
+    {limit: $limit}
+)
 YIELD node, score
 RETURN node.chunk_id AS chunk_id, score
 """
@@ -35,12 +40,14 @@ class HybridRetriever:
         store: Neo4jKnowledgeStore | None = None,
         embeddings: Any | None = None,
         answer_model: Any | None = None,
+        rrf_constant: int = RRF_CONSTANT,
     ) -> None:
         self._owns_store = store is None
         self.store = store or Neo4jKnowledgeStore()
         self.embeddings = embeddings or get_embeddings()
         self.graph_retriever = GraphRetriever(self.store)
         self.answer_model = answer_model
+        self.rrf_constant = rrf_constant
 
     def retrieve(self, query: str, top_k: int = 5) -> list[dict]:
         if not query.strip():
@@ -71,8 +78,18 @@ class HybridRetriever:
             )
 
         fused: dict[str, dict] = {}
-        self._add_ranked_results(fused, vector_rows, "vector_score")
-        self._add_ranked_results(fused, fulltext_rows, "fulltext_score")
+        self._add_ranked_results(
+            fused,
+            vector_rows,
+            "vector_score",
+            self.rrf_constant,
+        )
+        self._add_ranked_results(
+            fused,
+            fulltext_rows,
+            "fulltext_score",
+            self.rrf_constant,
+        )
         ranked = sorted(
             fused.values(),
             key=lambda result: result["score"],
@@ -131,6 +148,7 @@ class HybridRetriever:
         fused: dict[str, dict],
         rows: list[dict],
         score_name: str,
+        rrf_constant: int = RRF_CONSTANT,
     ) -> None:
         for rank, row in enumerate(rows, start=1):
             chunk_id = row["chunk_id"]
@@ -138,7 +156,7 @@ class HybridRetriever:
                 chunk_id,
                 {"chunk_id": chunk_id, "score": 0.0},
             )
-            result["score"] += 1 / (RRF_CONSTANT + rank)
+            result["score"] += 1 / (rrf_constant + rank)
             result[score_name] = row["score"]
 
     @staticmethod
@@ -151,10 +169,4 @@ class HybridRetriever:
             f"{relation['source']} {relation['relation']} {relation['target']}"
             for relation in source.get("relations", [])
         )
-        return (
-            f"[S{index}] Source: {source.get('source_name') or 'Unknown'}; "
-            f"location: {source.get('locator') or 'Unknown'}\n"
-            f"Text: {source.get('text') or ''}\n"
-            f"Entities: {entities or 'None'}\n"
-            f"Graph relations: {relations or 'None'}"
-        )
+        return format_source(index, source)

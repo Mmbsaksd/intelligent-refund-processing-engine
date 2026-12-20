@@ -100,9 +100,9 @@ This is a consistency check, not proof that the document is genuine.
 #### `POST /api/v1/agent/policy/query`
 Roles: `AI_AGENT_SERVICE`, `OPS_MAKER`, `OPS_CHECKER`, `OPS_MANAGER`, `COMPLIANCE_OFFICER`.
 
-Runs hybrid vector/full-text retrieval and returns an LLM-generated advisory answer
-with source chunks. This answer is not an authorization; refund decisions must
-still pass the deterministic guardrails.
+Runs the retrieval pipeline, including query and citation-output guardrails, and
+returns an LLM-generated advisory answer with source chunks. This answer is not
+an authorization; refund decisions must still pass the deterministic guardrails.
 
 Request body:
 ```json
@@ -112,8 +112,11 @@ Request body:
 }
 ```
 
-`query` must contain non-whitespace text and be at most 4,000 characters.
-`top_k` defaults to 5 and is limited to 1–50.
+`query` must contain non-whitespace text and be at most 4,000 characters; the
+retrieval guardrail defaults to a 2,000-character limit, configurable with
+`RETRIEVAL_MAX_QUERY_LENGTH`. `top_k` defaults to 5 and is limited to 1–50.
+The response includes a `status` such as `answered` or `insufficient_evidence`,
+the answer, sources, and `advisory: true`.
 
 #### `POST /api/v1/policies/ingest`
 Roles: `OPS_MANAGER`, `COMPLIANCE_OFFICER`. **`AI_AGENT_SERVICE` receives `403 Forbidden`.**

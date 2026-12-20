@@ -26,8 +26,10 @@ and received HTTP 403 for another customer's payment. The route is in
 
 Before the agent endpoints were added, the combined backend and knowledge-graph
 suite passed 59 tests. After adding and testing the policy endpoints, the full
-suite passes 66 tests. Additional isolated probes exposed the policy gaps below;
-a passing suite does not establish full parity with the companion's scenarios.
+suite passed 66 tests. After merging the latest retrieval-pipeline work and
+connecting policy queries to its input/output guardrails, the full suite passes
+73 tests. Additional isolated probes exposed the policy gaps below; a passing
+suite does not establish full parity with the companion's scenarios.
 
 ## Gaps requiring remediation
 
@@ -49,8 +51,9 @@ a passing suite does not establish full parity with the companion's scenarios.
 - [`backend_tools.py`](../src/api/tools/backend_tools.py) provides an agent tool
   for cited policy retrieval alongside refund-case tools. It remains a tool
   library; this change does not add a standalone chat/agent orchestrator.
-- `POST /api/v1/agent/policy/query` exposes hybrid retrieval and cited answers to
-  the AI service and authorized staff.
+- `POST /api/v1/agent/policy/query` exposes the retrieval pipeline, including
+  query/output guardrails and cited answers, to the AI service and authorized
+  staff.
 - `POST /api/v1/policies/ingest` accepts uploaded policy files but is restricted
   to `OPS_MANAGER` and `COMPLIANCE_OFFICER`; AI agents cannot alter the policy
   corpus. Files are retained under the ignored `data/policies` directory;

@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 
-from .hybrid_retriever import HybridRetriever
+from config.settings import settings
+
+from .pipeline import RetrievalPipeline
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -11,13 +13,17 @@ def main(argv: list[str] | None = None) -> None:
         description="Ask a refund question using the Neo4j policy graph."
     )
     parser.add_argument("query", help="Refund policy question")
-    parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=settings.retrieval_default_top_k,
+    )
     args = parser.parse_args(argv)
 
-    retriever = HybridRetriever()
+    pipeline = RetrievalPipeline()
     try:
-        result = retriever.answer(args.query, top_k=args.top_k)
+        result = pipeline.answer(args.query, top_k=args.top_k)
     finally:
-        retriever.close()
+        pipeline.close()
 
     print(json.dumps(result, indent=2, ensure_ascii=False))

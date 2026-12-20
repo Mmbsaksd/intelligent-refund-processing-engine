@@ -14,6 +14,7 @@ from schemas.policy import (
     PolicyIngestionResponse,
     PolicyQueryRequest,
     PolicyQueryResponse,
+    PolicyQueryStatus,
 )
 from services.policy_knowledge_service import PolicyKnowledgeService
 
@@ -69,7 +70,14 @@ def query_policy(
     """Return advisory policy retrieval with source citations for agents and staff."""
     _validate_knowledge_configuration()
     try:
-        result = PolicyKnowledgeService.query(request.query, request.top_k)
+        result = PolicyKnowledgeService.query(
+            request.query,
+            request.top_k,
+            authorization_context={
+                "user_id": current_user.user_id,
+                "role": current_user.role.value,
+            },
+        )
     except (RuntimeError, ServiceUnavailable) as exc:
         logger.exception("Policy retrieval service is unavailable")
         raise HTTPException(
@@ -77,6 +85,7 @@ def query_policy(
             detail="Policy retrieval service is unavailable",
         ) from exc
     return PolicyQueryResponse(
+        status=PolicyQueryStatus(result["status"]),
         answer=result["answer"],
         sources=result["sources"],
         advisory=True,

@@ -225,8 +225,19 @@ def save_proposed_decision(case_id: str, decision_payload: dict) -> dict:
 def search_refund_policy(query: str, top_k: int = 5) -> dict:
     """Retrieve advisory refund-policy guidance with source citations."""
     try:
-        result = PolicyKnowledgeService.query(query, top_k)
-        return {"ok": True, **result, "advisory": True}
+        result = PolicyKnowledgeService.query(
+            query,
+            top_k,
+            authorization_context={
+                "user_id": AGENT_AUTH.user_id,
+                "role": AGENT_AUTH.role.value,
+            },
+        )
+        return {
+            "ok": result["status"] in {"answered", "insufficient_evidence"},
+            **result,
+            "advisory": True,
+        }
     except Exception as exc:
         return _failure(exc)
 

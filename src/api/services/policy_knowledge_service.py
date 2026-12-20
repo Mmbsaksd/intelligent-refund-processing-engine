@@ -1,27 +1,46 @@
 from pathlib import Path
 
+from src.retrieval.pipeline import RetrievalPipeline
+from src.retrieval.schemas import RetrievalRequest, RetrievalStatus
+
 
 class PolicyKnowledgeService:
     @staticmethod
-    def query(query: str, top_k: int) -> dict:
-        from src.retrieval.hybrid_retriever import HybridRetriever
-
-        retriever = HybridRetriever()
+    def query(
+        query: str,
+        top_k: int,
+        authorization_context: dict[str, str] | None = None,
+    ) -> dict:
+        pipeline = RetrievalPipeline()
         try:
-            result = retriever.answer(query, top_k=top_k)
+            response = pipeline.execute(
+                RetrievalRequest(
+                    query=query,
+                    top_k=top_k,
+                    authorization_context=authorization_context,
+                )
+            )
+            if response.status in {
+                RetrievalStatus.RETRIEVAL_FAILURE,
+                RetrievalStatus.GENERATION_FAILURE,
+                RetrievalStatus.OUTPUT_VALIDATION_FAILED,
+            }:
+                raise RuntimeError(
+                    f"Policy retrieval failed with status {response.status.value}"
+                )
             return {
-                "answer": result["answer"],
+                "status": response.status.value,
+                "answer": response.answer,
                 "sources": [
                     {
                         key: value
-                        for key, value in source.items()
-                        if key != "source_path"
+                        for key, value in source.items() if key != "source_path"
                     }
-                    for source in result["sources"]
+                    for source in response.sources
                 ],
             }
         finally:
-            retriever.close()
+            pipeline.close()
 
     @staticmethod
     def ingest_file(path: Path) -> dict:
