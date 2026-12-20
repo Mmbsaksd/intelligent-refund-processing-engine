@@ -15,7 +15,7 @@ RETURN node.chunk_id AS chunk_id, score
 """
 
 FULLTEXT_SEARCH_QUERY = """
-CALL db.index.fulltext.queryNodes('chunk_text', $query, {limit: $limit})
+CALL db.index.fulltext.queryNodes('chunk_text', $fulltext_query, {limit: $limit})
 YIELD node, score
 RETURN node.chunk_id AS chunk_id, score
 """
@@ -67,7 +67,7 @@ class HybridRetriever:
             fulltext_rows = self._run_query(
                 FULLTEXT_SEARCH_QUERY,
                 limit=top_k,
-                query=fulltext_query,
+                fulltext_query=fulltext_query,
             )
 
         fused: dict[str, dict] = {}
