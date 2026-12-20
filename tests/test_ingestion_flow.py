@@ -8,6 +8,7 @@ from docx import Document
 from src.ingestion import pipeline as ingestion_module
 from src.knowledge_graph import pipeline as graph_module
 from src.knowledge_graph.schema import ChunkKnowledge
+from src.ontology import OntologyMapping
 
 
 class FakeStore:
@@ -16,7 +17,9 @@ class FakeStore:
     def __init__(self) -> None:
         self.verified = False
         self.schema_created = False
-        self.writes: list[tuple[dict, list[float], ChunkKnowledge]] = []
+        self.writes: list[
+            tuple[dict, list[float], ChunkKnowledge, dict[str, OntologyMapping]]
+        ] = []
         self.closed = False
 
     def verify_connection(self) -> None:
@@ -30,8 +33,9 @@ class FakeStore:
         chunk: dict,
         embedding: list[float],
         knowledge: ChunkKnowledge,
+        ontology_mappings: dict[str, OntologyMapping],
     ) -> None:
-        self.writes.append((chunk, embedding, knowledge))
+        self.writes.append((chunk, embedding, knowledge, ontology_mappings))
 
     def close(self) -> None:
         self.closed = True

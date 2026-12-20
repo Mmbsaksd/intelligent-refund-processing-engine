@@ -1,6 +1,7 @@
 from typing import Protocol
 
 from ..ingestion.embeddings import get_embeddings
+from .ontology_mapper import align_knowledge
 from .store import Neo4jKnowledgeStore
 from .extractor import BankingKnowledgeExtractor
 
@@ -32,5 +33,11 @@ class KnowledgeGraphPipeline:
                     f"{self.store.embedding_dimensions}, got {len(vector)}"
                 )
             extracted = self.extractor.extract(chunk["text"])
-            self.store.upsert_chunk(chunk, vector, extracted)
+            ontology_mappings = align_knowledge(extracted)
+            self.store.upsert_chunk(
+                chunk,
+                vector,
+                extracted,
+                ontology_mappings,
+            )
         return len(chunks)

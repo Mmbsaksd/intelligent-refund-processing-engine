@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 EntityType = Literal[
-    "PaymentRail", "RefundRule", "TransactionStatus", "TimeLimit",
+    "Bank", "PaymentRail", "RefundRule", "TransactionStatus", "TimeLimit",
     "PaymentNetwork", "DisputeType", "BankingProduct", "RegulatoryBody",
 ]
 

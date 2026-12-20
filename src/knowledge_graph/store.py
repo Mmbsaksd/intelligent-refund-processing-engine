@@ -4,6 +4,7 @@ import json
 from neo4j import GraphDatabase, Driver
 from neo4j.exceptions import ServiceUnavailable
 from config.settings import settings
+from .ontology_mapper import OntologyMapping
 from .schema import ChunkKnowledge
 
 
@@ -37,13 +38,30 @@ class Neo4jKnowledgeStore:
         from .index_manager import ensure_indexes
         ensure_indexes(self.driver, self.database, settings.embedding_dimensions)
 
-    def upsert_chunk(self, chunk: dict, embedding: list[float], knowledge: ChunkKnowledge) -> None:
+    def upsert_chunk(
+        self,
+        chunk: dict,
+        embedding: list[float],
+        knowledge: ChunkKnowledge,
+        ontology_mappings: dict[str, OntologyMapping] | None = None,
+    ) -> None:
         params = {**chunk, "embedding": embedding}
         with self.driver.session(database=self.database) as session:
-            session.execute_write(self._write_chunk, params, knowledge.model_dump())
+            session.execute_write(
+                self._write_chunk,
+                params,
+                knowledge.model_dump(),
+                ontology_mappings or {},
+            )
 
     @staticmethod
-    def _write_chunk(tx, chunk: dict, knowledge: dict) -> None:
+    def _write_chunk(
+        tx,
+        chunk: dict,
+        knowledge: dict,
+        ontology_mappings: dict[str, OntologyMapping] | None = None,
+    ) -> None:
+        ontology_mappings = ontology_mappings or {}
         tx.run("""
             MERGE (d:Document {document_id: $document_id})
             SET d.name = $source_name, d.path = $source_path,
@@ -73,6 +91,13 @@ class Neo4jKnowledgeStore:
                      ensure_ascii=False,
                  ),
                  evidence=entity["evidence"]).consume()
+            mapping = ontology_mappings.get(entity["entity_type"])
+            if mapping is not None:
+                Neo4jKnowledgeStore._write_ontology_alignment(
+                    tx,
+                    entity_key,
+                    mapping,
+                )
 
         for relation in knowledge.get("relations", []):
             source_key = f"{relation['source_type']}::{relation['source_name'].strip().lower()}"
@@ -97,3 +122,42 @@ class Neo4jKnowledgeStore:
                 target_type=relation["target_type"],
                 evidence=relation["evidence"],
             ).consume()
+            for entity_key, entity_type in (
+                (source_key, relation["source_type"]),
+                (target_key, relation["target_type"]),
+            ):
+                mapping = ontology_mappings.get(entity_type)
+                if mapping is not None:
+                    Neo4jKnowledgeStore._write_ontology_alignment(
+                        tx,
+                        entity_key,
+                        mapping,
+                    )
+
+    @staticmethod
+    def _write_ontology_alignment(
+        tx,
+        entity_key: str,
+        mapping: OntologyMapping,
+    ) -> None:
+        tx.run("""
+            MATCH (e:BankingEntity {entity_key: $entity_key})
+            MERGE (f:FIBOClass {iri: $fibo_iri})
+            SET f.label = $fibo_label, f.module_iri = $module_iri,
+                f.version_iri = $version_iri, f.ontology = 'FIBO'
+            MERGE (e)-[a:ALIGNS_WITH]->(f)
+            SET a.mapping_relation = $mapping_relation,
+                a.mapping_version = $mapping_version,
+                a.mapping_status = $mapping_status,
+                a.source_url = $source_url
+        """,
+            entity_key=entity_key,
+            fibo_iri=mapping.fibo_iri,
+            fibo_label=mapping.fibo_label,
+            module_iri=mapping.module_iri,
+            version_iri=mapping.version_iri,
+            mapping_relation=mapping.mapping_relation,
+            mapping_version=mapping.mapping_version,
+            mapping_status=mapping.mapping_status,
+            source_url=mapping.source_url,
+        ).consume()

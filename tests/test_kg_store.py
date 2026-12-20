@@ -5,6 +5,7 @@ from neo4j.exceptions import ServiceUnavailable
 
 from src.knowledge_graph.schema import ChunkKnowledge, ExtractedRelation
 from src.knowledge_graph.store import Neo4jKnowledgeStore
+from src.ontology import FIBO_MAPPINGS
 
 
 def test_verify_connection_explains_unavailable_local_neo4j() -> None:
@@ -111,3 +112,41 @@ def test_entity_attributes_are_encoded_as_a_neo4j_property_string() -> None:
     entity_query, parameters = transaction.calls[1]
     assert "e.attributes_json = $attributes_json" in entity_query
     assert parameters["attributes_json"] == '{"refund_days": 5}'
+
+
+def test_fibo_mapping_is_written_as_an_alignment_edge() -> None:
+    transaction = FakeTransaction()
+    knowledge = ChunkKnowledge(
+        entities=[
+            {
+                "name": "Example Bank",
+                "entity_type": "Bank",
+                "evidence": "Example Bank policy.",
+            }
+        ]
+    )
+
+    Neo4jKnowledgeStore._write_chunk(
+        transaction,
+        {
+            "chunk_id": "chunk-1",
+            "document_id": "document-1",
+            "source_name": "policy.pdf",
+            "source_path": "policy.pdf",
+            "source_type": "pdf",
+            "content_hash": "hash",
+            "text": "policy text",
+            "embedding": [0.0],
+            "locator": "page:1",
+            "chunk_index": 0,
+            "start_index": 0,
+        },
+        knowledge.model_dump(),
+        {"Bank": FIBO_MAPPINGS["Bank"]},
+    )
+
+    alignment_query, parameters = transaction.calls[-1]
+    assert "MERGE (f:FIBOClass {iri: $fibo_iri})" in alignment_query
+    assert "ALIGNS_WITH" in alignment_query
+    assert parameters["fibo_iri"] == FIBO_MAPPINGS["Bank"].fibo_iri
+    assert parameters["mapping_relation"] == "skos:exactMatch"

@@ -43,6 +43,9 @@ ingestion extracts selectable text; scanned/image-only PDFs need OCR before
 ingestion. The configured chat model makes one extraction request per chunk.
 Gemini requests are paced below the free-tier limit of 15 requests per minute,
 so large ingestions can take several seconds per chunk.
+Before Neo4j writes, the ingestion pipeline aligns reviewed entity types to
+versioned FIBO classes. Currently `Bank` is aligned; refund-specific concepts
+remain in the local graph vocabulary until their mappings are reviewed.
 
 ### Ask a refund question
 

@@ -8,6 +8,7 @@ MATCH (c:Chunk {chunk_id: chunk_id})
 OPTIONAL MATCH (d:Document)-[:HAS_CHUNK]->(c)
 OPTIONAL MATCH (c)-[m:MENTIONS]->(e:BankingEntity)
 OPTIONAL MATCH (e)-[r]-(related:BankingEntity)
+OPTIONAL MATCH (e)-[a:ALIGNS_WITH]->(f:FIBOClass)
 WITH c, d,
      collect(DISTINCT CASE WHEN e IS NULL THEN null ELSE {
          name: e.name,
@@ -21,7 +22,16 @@ WITH c, d,
          relation: type(r),
          target: endNode(r).name,
          evidence: r.evidence
-     } END) AS relations
+     } END) AS relations,
+     collect(DISTINCT CASE WHEN a IS NULL THEN null ELSE {
+         entity: e.name,
+         entity_type: e.entity_type,
+         fibo_iri: f.iri,
+         fibo_label: f.label,
+         mapping_relation: a.mapping_relation,
+         mapping_status: a.mapping_status,
+         version_iri: f.version_iri
+     } END) AS ontology_alignments
 RETURN c.chunk_id AS chunk_id,
        c.text AS text,
        c.locator AS locator,
@@ -29,7 +39,8 @@ RETURN c.chunk_id AS chunk_id,
        d.name AS source_name,
        d.path AS source_path,
        entities,
-       relations
+       relations,
+       ontology_alignments
 """
 
 
