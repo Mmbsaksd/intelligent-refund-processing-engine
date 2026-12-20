@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from pydantic import ValidationError
+
+from config.settings import settings
+
+from .answerer import RefundAnswerModel
+from .context_builder import ContextBuilder
+from .hybrid_retriever import ANSWER_SYSTEM_PROMPT, HybridRetriever
+from .input_guardrails import InputGuardrail
+from .output_guardrails import OutputGuardrail
+from .query_processor import QueryProcessor
+from .schemas import (
+    GuardrailDecision,
+    RetrievalRequest,
+    RetrievalResponse,
+    RetrievalStatus,
+)
+
+logger = logging.getLogger(__name__)
+
+NO_EVIDENCE_ANSWER = (
+    "I couldn't find relevant refund policy evidence in the indexed documents."
+)
+INVALID_REQUEST_ANSWER = "The retrieval request was invalid."
+GUARDRAIL_REJECTED_ANSWER = "The request was blocked by retrieval guardrails."
+CLARIFICATION_ANSWER = "Please provide the missing information needed to search."
+AUTHORIZATION_ANSWER = "Trusted authorization context is required for this request."
+RETRIEVAL_FAILURE_ANSWER = "The policy retrieval service is temporarily unavailable."
+GENERATION_FAILURE_ANSWER = "The answer could not be generated from the evidence."
+OUTPUT_FAILURE_ANSWER = "The generated answer failed safety validation."
+
+
+class RetrievalPipeline:
+    def __init__(
+        self,
+        retriever: HybridRetriever | None = None,
+        answer_model: Any | None = None,
+        query_processor: QueryProcessor | None = None,
+        input_guardrail: InputGuardrail | None = None,
+        context_builder: ContextBuilder | None = None,
+        output_guardrail: OutputGuardrail | None = None,
+    ) -> None:
+        self._owns_retriever = retriever is None
+        self.retriever = retriever or HybridRetriever(
+            rrf_constant=settings.retrieval_rrf_constant
+        )
+        self.answer_model = answer_model
+        self.query_processor = query_processor or QueryProcessor()
+        self.input_guardrail = input_guardrail or InputGuardrail()
+        self.context_builder = context_builder or ContextBuilder(
+            settings.retrieval_context_char_budget
+        )
+        self.output_guardrail = output_guardrail or OutputGuardrail()
+
+    def execute(
+        self,
+        request: RetrievalRequest | dict[str, Any],
+    ) -> RetrievalResponse:
+        try:
+            validated_request = (
+                request
+                if isinstance(request, RetrievalRequest)
+                else RetrievalRequest.model_validate(request)
+            )
+        except ValidationError as error:
+            logger.warning("Invalid retrieval request: %s", error)
+            return RetrievalResponse(
+                status=RetrievalStatus.INVALID_REQUEST,
+                answer=INVALID_REQUEST_ANSWER,
+                error="Invalid retrieval request.",
+            )
+
+        guardrail = self.input_guardrail.evaluate(validated_request)
+        if guardrail.decision != GuardrailDecision.ALLOW:
+            status = {
+                GuardrailDecision.BLOCK: RetrievalStatus.GUARDRAIL_REJECTED,
+                GuardrailDecision.CLARIFICATION_REQUIRED: (
+                    RetrievalStatus.CLARIFICATION_REQUIRED
+                ),
+                GuardrailDecision.AUTHORIZATION_REQUIRED: (
+                    RetrievalStatus.AUTHORIZATION_REQUIRED
+                ),
+            }[guardrail.decision]
+            answer = {
+                GuardrailDecision.BLOCK: GUARDRAIL_REJECTED_ANSWER,
+                GuardrailDecision.CLARIFICATION_REQUIRED: CLARIFICATION_ANSWER,
+                GuardrailDecision.AUTHORIZATION_REQUIRED: AUTHORIZATION_ANSWER,
+            }[guardrail.decision]
+            return RetrievalResponse(
+                status=status,
+                answer=answer,
+                guardrail=guardrail,
+            )
+
+        understanding = self.query_processor.process(
+            validated_request.query,
+            validated_request.application_context,
+        )
+        if understanding.requires_clarification:
+            return RetrievalResponse(
+                status=RetrievalStatus.CLARIFICATION_REQUIRED,
+                answer=CLARIFICATION_ANSWER,
+                query_understanding=understanding,
+                guardrail=guardrail,
+            )
+
+        merged_sources: dict[str, dict[str, Any]] = {}
+        retrieval_failed = False
+        for retrieval_query in understanding.retrieval_queries:
+            try:
+                sources = self.retriever.retrieve(
+                    retrieval_query,
+                    top_k=validated_request.top_k,
+                )
+            except Exception:
+                retrieval_failed = True
+                logger.exception(
+                    "Retrieval failed for query classification=%s",
+                    understanding.intent,
+                )
+                continue
+            for source in sources:
+                chunk_id = source.get("chunk_id")
+                if chunk_id and chunk_id not in merged_sources:
+                    merged_sources[chunk_id] = source
+
+        if not merged_sources:
+            return RetrievalResponse(
+                status=(
+                    RetrievalStatus.RETRIEVAL_FAILURE
+                    if retrieval_failed
+                    else RetrievalStatus.INSUFFICIENT_EVIDENCE
+                ),
+                answer=(
+                    RETRIEVAL_FAILURE_ANSWER
+                    if retrieval_failed
+                    else NO_EVIDENCE_ANSWER
+                ),
+                query_understanding=understanding,
+                guardrail=guardrail,
+            )
+
+        sources = list(merged_sources.values())
+        context = self.context_builder.build(sources)
+        if not context.sufficient:
+            return RetrievalResponse(
+                status=RetrievalStatus.INSUFFICIENT_EVIDENCE,
+                answer=NO_EVIDENCE_ANSWER,
+                sources=sources,
+                query_understanding=understanding,
+                guardrail=guardrail,
+            )
+
+        if self.answer_model is None:
+            self.answer_model = RefundAnswerModel()
+        try:
+            response = self.answer_model.invoke([
+                ("system", ANSWER_SYSTEM_PROMPT),
+                (
+                    "human",
+                    f"Question: {validated_request.query}\n\n"
+                    f"Policy evidence:\n{context.text}",
+                ),
+            ])
+        except Exception:
+            logger.exception("Answer generation failed")
+            return RetrievalResponse(
+                status=RetrievalStatus.GENERATION_FAILURE,
+                answer=GENERATION_FAILURE_ANSWER,
+                sources=context.sources,
+                query_understanding=understanding,
+                guardrail=guardrail,
+            )
+
+        content = getattr(response, "content", response)
+        if isinstance(content, str):
+            answer = content
+        elif isinstance(content, list):
+            answer = "\n".join(
+                part.get("text", str(part)) if isinstance(part, dict) else str(part)
+                for part in content
+            )
+        else:
+            answer = str(content)
+
+        output_guardrail = self.output_guardrail.validate(
+            answer,
+            context.sources,
+        )
+        if output_guardrail.decision != GuardrailDecision.ALLOW:
+            return RetrievalResponse(
+                status=RetrievalStatus.OUTPUT_VALIDATION_FAILED,
+                answer=OUTPUT_FAILURE_ANSWER,
+                sources=context.sources,
+                query_understanding=understanding,
+                guardrail=output_guardrail,
+            )
+
+        return RetrievalResponse(
+            status=RetrievalStatus.ANSWERED,
+            answer=answer,
+            sources=context.sources,
+            query_understanding=understanding,
+            guardrail=guardrail,
+        )
+
+    def answer(self, query: str, top_k: int = 5) -> dict[str, Any]:
+        response = self.execute(
+            RetrievalRequest(query=query, top_k=top_k)
+        )
+        return {"answer": response.answer, "sources": response.sources}
+
+    def close(self) -> None:
+        if self._owns_retriever:
+            self.retriever.close()
