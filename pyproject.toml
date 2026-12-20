@@ -37,4 +37,4 @@ include = ["config*", "src*"]
 exclude = ["tests*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "src/api"]
