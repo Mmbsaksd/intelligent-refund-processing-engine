@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "intelligent-refund-processing-engine"
+version = "0.1.0"
+description = "Refund policy ingestion and knowledge graph"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7",
+    "pydantic-settings>=2.2",
+    "python-dotenv>=1.0",
+    "neo4j>=5.18,<6",
+    "PyMuPDF>=1.24",
+    "python-docx>=1.1",
+    "openpyxl>=3.1",
+    "langchain-openai>=0.1.8",
+    "langchain-text-splitters>=0.2",
+]
+
+[project.optional-dependencies]
+embeddings = [
+    "langchain-huggingface>=0.1.0",
+    "sentence-transformers>=3.0",
+]
+dev = ["pytest>=8.2"]
+gemini = ["langchain-google-genai>=2.0.0"]
+
+[project.scripts]
+ingest-policies = "src.ingestion.cli:main"
+query-refund = "src.retrieval.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["config*", "src*"]
+exclude = ["tests*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

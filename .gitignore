@@ -1,0 +1,7 @@
+.env
+.venv/
+*.egg-info/
+__pycache__/
+*.py[cod]
+/data/policies/*
+!/data/policies/.gitkeep
