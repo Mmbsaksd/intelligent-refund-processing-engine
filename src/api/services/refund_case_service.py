@@ -1,9 +1,11 @@
 """
 Refund case service for idempotent case creation, duplicate linking, and state machine.
 """
+import hashlib
 import json
 import secrets
-from datetime import datetime
+import sqlite3
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple, Any
 from db.connection import get_db_connection
 from schemas.refund import (
@@ -11,8 +13,10 @@ from schemas.refund import (
     DecisionState, ReasonCode, CaseClassification
 )
 from schemas.auth import AuthContext
+from schemas.approval import ApprovalTier
 from services.payment_service import PaymentService
 from services.guardrail_service import DeterministicGuardrailService
+from services.approval_service import ApprovalService
 
 class RefundCaseService:
     """Service for refund case operations."""
@@ -20,7 +24,8 @@ class RefundCaseService:
     @staticmethod
     def create_refund_case(
         request: CaseCreateRequest,
-        auth_context: AuthContext
+        auth_context: AuthContext,
+        idempotency_key: Optional[str] = None
     ) -> Tuple[Optional[RefundCase], str]:
         """
         Idempotently create a new refund case or return duplicate.
@@ -28,6 +33,7 @@ class RefundCaseService:
         Args:
             request: Case creation request
             auth_context: Authentication context
+            idempotency_key: Optional idempotency key
             
         Returns:
             Tuple of (created case, status message)
@@ -36,18 +42,67 @@ class RefundCaseService:
         try:
             cursor = conn.cursor()
             
-            # Check for duplicate open case (Policy Section 8)
-            cursor.execute(
-                """
-                SELECT case_id FROM refund_cases 
-                WHERE payment_id = ? AND reason_code = ? AND status = 'OPEN'
-                """,
-                (request.payment_id, request.reason_code.value)
-            )
-            duplicate = cursor.fetchone()
+            # Check idempotency key if provided
+            if idempotency_key:
+                request_hash = hashlib.sha256(
+                    json.dumps(request.model_dump(), sort_keys=True).encode()
+                ).hexdigest()
+                
+                cursor.execute(
+                    """
+                    SELECT response_status, response_body 
+                    FROM idempotency_keys 
+                    WHERE idempotency_key = ? AND endpoint = '/api/v1/refunds/cases' 
+                    AND request_hash = ?
+                    """,
+                    (idempotency_key, request_hash)
+                )
+                cached = cursor.fetchone()
+                if cached:
+                    return None, f"IDEMPOTENT_RETURN: {cached['response_body']}"
             
-            if duplicate:
-                return None, f"DUPLICATE_LINKED: Case {duplicate['case_id']} already exists"
+            # Check for duplicate open case (Policy Section 8)
+            # Using unique index idx_unique_open_case for enforcement
+            try:
+                cursor.execute(
+                    """
+                    SELECT case_id FROM refund_cases 
+                    WHERE payment_id = ? AND reason_code = ? AND status = 'OPEN'
+                    """,
+                    (request.payment_id, request.reason_code.value)
+                )
+                duplicate = cursor.fetchone()
+                
+                if duplicate:
+                    message = f"DUPLICATE_LINKED: Case {duplicate['case_id']} already exists"
+                    # Save to idempotency table
+                    if idempotency_key:
+                        cursor.execute(
+                            """
+                            INSERT OR REPLACE INTO idempotency_keys 
+                            (idempotency_key, endpoint, request_hash, response_status, response_body)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (idempotency_key, '/api/v1/refunds/cases', request_hash, 409, message)
+                        )
+                        conn.commit()
+                    return None, message
+                    
+            except sqlite3.IntegrityError as e:
+                if "idx_unique_open_case" in str(e):
+                    message = "DUPLICATE_LINKED: Unique constraint violation"
+                    if idempotency_key:
+                        cursor.execute(
+                            """
+                            INSERT OR REPLACE INTO idempotency_keys 
+                            (idempotency_key, endpoint, request_hash, response_status, response_body)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (idempotency_key, '/api/v1/refunds/cases', request_hash, 409, message)
+                        )
+                        conn.commit()
+                    return None, message
+                raise
             
             # Get payment details
             payment = PaymentService.get_payment_details(request.payment_id)
@@ -68,7 +123,7 @@ class RefundCaseService:
                 payment_id=request.payment_id,
                 requester_id=request.requester_id,
                 channel=request.channel,
-                request_time=datetime.utcnow(),
+                request_time=datetime.now(timezone.utc),
                 requested_amount_cents=request.requested_amount_cents,
                 reason_code=request.reason_code,
                 case_classification=classification,
@@ -106,6 +161,7 @@ class RefundCaseService:
             
             # Log audit event
             RefundCaseService._log_audit_event(
+                conn=conn,
                 case_id=case.case_id,
                 actor=auth_context.user_id,
                 event_type="CASE_CREATED",
@@ -117,6 +173,22 @@ class RefundCaseService:
                     "reason_code": case.reason_code.value,
                 }
             )
+            
+            # Save to idempotency table if key provided
+            if idempotency_key:
+                response_body = json.dumps({
+                    "case_id": case.case_id,
+                    "status": "CREATED"
+                })
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO idempotency_keys 
+                    (idempotency_key, endpoint, request_hash, response_status, response_body)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (idempotency_key, '/api/v1/refunds/cases', request_hash, 201, response_body)
+                )
+                conn.commit()
             
             return case, "CREATED"
             
@@ -203,7 +275,7 @@ class RefundCaseService:
             # Prepare update data
             update_data = {
                 "decision_state": decision_state.value,
-                "updated_at": datetime.utcnow().isoformat(),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
             }
             
             # Add guardrail results if available
@@ -245,14 +317,16 @@ class RefundCaseService:
             values.append(case_id)  # For WHERE clause
             
             cursor.execute(
-                f"UPDATE refund_cases SET {set_clause} WHERE case_id = ?",
+                f"UPDATE refund_cases SET {set_clause} WHERE case_id = ? AND status = 'OPEN'",
                 values
             )
             
-            conn.commit()
+            if cursor.rowcount == 0:
+                return False
             
             # Log audit event
             RefundCaseService._log_audit_event(
+                conn=conn,
                 case_id=case_id,
                 actor=auth_context.user_id,
                 event_type="GUARDRAIL_RUN",
@@ -262,7 +336,8 @@ class RefundCaseService:
                 }
             )
             
-            return cursor.rowcount > 0
+            conn.commit()
+            return True
             
         finally:
             conn.close()
@@ -271,55 +346,149 @@ class RefundCaseService:
     def propose_decision(
         case_id: str,
         decision_payload: Dict[str, Any],
-        auth_context: AuthContext
-    ) -> bool:
+        auth_context: AuthContext,
+        evidence_refs: Optional[List[str]] = None,
+        mode: str = "enforced"
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
-        Propose a decision for a case.
+        Propose a decision for a case with guardrail enforcement.
         
         Args:
             case_id: Case ID
             decision_payload: Decision payload
             auth_context: Authentication context
+            evidence_refs: Evidence file references
+            mode: "enforced" (default) or "ontology_only"
             
         Returns:
-            True if successful, False otherwise
+            Tuple of (success, message, guardrail_result)
         """
         conn = get_db_connection()
         try:
             cursor = conn.cursor()
             
-            # Update case with decision
+            # Get case and payment details
+            cursor.execute(
+                """
+                SELECT rc.*, p.* 
+                FROM refund_cases rc
+                JOIN payments p ON rc.payment_id = p.payment_id
+                WHERE rc.case_id = ? AND rc.status = 'OPEN'
+                """,
+                (case_id,)
+            )
+            row = cursor.fetchone()
+            
+            if not row:
+                return False, "Case not found or not OPEN", None
+            
+            case = RefundCaseService._row_to_case(row)
+            
+            # Get payment details
+            from services.payment_service import PaymentService
+            from schemas.payment import PaymentDetails, Channel, PaymentType, PurposeCode, SettlementStatus
+            
+            payment_details = PaymentDetails(
+                payment_id=row["payment_id"],
+                customer_id=row["customer_id"],
+                channel=Channel(row["channel"]),
+                type_code=PaymentType(row["type_code"]),
+                purpose_code=PurposeCode(row["purpose_code"]),
+                amount_cents=row["amount_cents"],
+                currency=row["currency"],
+                fx_reference_rate=row["fx_reference_rate"],
+                origin_country=row["origin_country"],
+                destination_country=row["destination_country"],
+                beneficiary_id=row["beneficiary_id"],
+                beneficiary_name=row["beneficiary_name"],
+                execution_time=datetime.fromisoformat(row["execution_time"]),
+                settlement_status=SettlementStatus(row["settlement_status"]),
+                payment_status=row["payment_status"],
+                original_fees_cents=row["original_fees_cents"],
+                cumulative_refunded_cents=row["cumulative_refunded_cents"],
+                policy_version=row["policy_version"],
+            )
+            
+            # Run guardrails (unless in ontology_only mode)
+            guardrail_result = None
+            if mode != "ontology_only":
+                guardrail_result = DeterministicGuardrailService.run_guardrails(
+                    case_id=case_id,
+                    payment_details=payment_details,
+                    proposed_decision_state=case.decision_state,
+                    proposed_amount_cents=case.requested_amount_cents,
+                    reason_code=case.reason_code,
+                    request_time=case.request_time
+                )
+                
+                # Override with guardrail result
+                final_decision_state = guardrail_result.final_decision_state
+                human_approval_required = guardrail_result.human_approval_required
+                permitted_amount_cents = guardrail_result.permitted_amount_cents
+            else:
+                final_decision_state = case.decision_state
+                human_approval_required = decision_payload.get("human_approval_required", False)
+                permitted_amount_cents = case.requested_amount_cents
+            
+            # Update case
             cursor.execute(
                 """
                 UPDATE refund_cases 
-                SET eligibility = ?, decision_state = ?, matched_rule_ids = ?,
+                SET decision_state = ?, eligibility = ?, matched_rule_ids = ?,
                     explanation = ?, next_action = ?, human_approval_required = ?,
-                    updated_at = ?, version = version + 1
-                WHERE case_id = ?
+                    permitted_amount_cents = ?, updated_at = ?, version = version + 1
+                WHERE case_id = ? AND status = 'OPEN'
                 """,
                 (
+                    final_decision_state.value,
                     decision_payload.get("eligibility"),
-                    decision_payload.get("decision_state"),
                     json.dumps(decision_payload.get("rule_ids", [])),
                     decision_payload.get("explanation"),
                     decision_payload.get("next_action"),
-                    1 if decision_payload.get("human_approval_required") else 0,
-                    datetime.utcnow().isoformat(),
+                    1 if human_approval_required else 0,
+                    permitted_amount_cents,
+                    datetime.now(timezone.utc).isoformat(),
                     case_id
                 )
             )
             
-            conn.commit()
+            if cursor.rowcount == 0:
+                return False, "Case is not OPEN or not found", guardrail_result
+            
+            # Create approval request if required
+            approval_created = False
+            if guardrail_result and guardrail_result.required_approval_tier:
+                if guardrail_result.required_approval_tier in {
+                    "MAKER_CHECKER", "OPS_MANAGER", "COMPLIANCE_CLEARANCE"
+                }:
+                    from services.approval_service import ApprovalService
+                    from schemas.approval import ApprovalTier
+                    
+                    approval_tier = ApprovalTier(guardrail_result.required_approval_tier)
+                    approval = ApprovalService.create_approval_request(
+                        case_id=case_id,
+                        required_tier=approval_tier,
+                        maker_id=auth_context.user_id,
+                        guardrail_result=guardrail_result.model_dump() if guardrail_result else None
+                    )
+                    approval_created = approval is not None
             
             # Log audit event
             RefundCaseService._log_audit_event(
+                conn=conn,
                 case_id=case_id,
                 actor=auth_context.user_id,
                 event_type="DECISION_PROPOSED",
-                payload=decision_payload
+                payload={
+                    "decision_payload": decision_payload,
+                    "guardrail_result": guardrail_result.model_dump() if guardrail_result else None,
+                    "approval_created": approval_created,
+                    "mode": mode
+                }
             )
             
-            return cursor.rowcount > 0
+            conn.commit()
+            return True, "Decision proposed successfully", guardrail_result
             
         finally:
             conn.close()
@@ -361,15 +530,17 @@ class RefundCaseService:
                     status.value,
                     refund_posting_id,
                     external_recall_reference,
-                    datetime.utcnow().isoformat(),
+                    datetime.now(timezone.utc).isoformat(),
                     case_id
                 )
             )
             
-            conn.commit()
+            if cursor.rowcount == 0:
+                return False
             
             # Log audit event
             RefundCaseService._log_audit_event(
+                conn=conn,
                 case_id=case_id,
                 actor=auth_context.user_id,
                 event_type="CASE_CLOSED",
@@ -380,7 +551,8 @@ class RefundCaseService:
                 }
             )
             
-            return cursor.rowcount > 0
+            conn.commit()
+            return True
             
         finally:
             conn.close()
@@ -395,8 +567,7 @@ class RefundCaseService:
         }:
             return CaseClassification.ERROR
         elif reason_code in {
-            ReasonCode.UNAUTHORIZED,
-            ReasonCode.DISCRETIONARY
+            ReasonCode.UNAUTHORIZED
         }:
             return CaseClassification.DISPUTE
         elif reason_code in {
@@ -404,6 +575,10 @@ class RefundCaseService:
             ReasonCode.MERCHANT_CANCEL
         }:
             return CaseClassification.AUTHORIZED_RETURN
+        elif reason_code == ReasonCode.DISCRETIONARY:
+            return CaseClassification.DISCRETIONARY
+        elif reason_code == ReasonCode.STATUTORY_REMEDY:
+            return CaseClassification.DISPUTE
         else:
             return CaseClassification.DISCRETIONARY
     
@@ -457,62 +632,55 @@ class RefundCaseService:
     
     @staticmethod
     def _log_audit_event(
+        conn,
         case_id: str,
         actor: str,
         event_type: str,
         payload: Dict[str, Any]
     ):
-        """Log audit event with hash chaining."""
-        conn = get_db_connection()
-        try:
-            cursor = conn.cursor()
-            
-            # Get previous hash for this case
-            cursor.execute(
-                """
-                SELECT event_hash FROM audit_events 
-                WHERE case_id = ? 
-                ORDER BY timestamp DESC LIMIT 1
-                """,
-                (case_id,)
+        """Log audit event with hash chaining (atomic with caller's transaction)."""
+        cursor = conn.cursor()
+        
+        # Get previous hash for this case (ordered by event_id)
+        cursor.execute(
+            """
+            SELECT event_hash FROM audit_events 
+            WHERE case_id = ? 
+            ORDER BY event_id DESC LIMIT 1
+            """,
+            (case_id,)
+        )
+        prev_row = cursor.fetchone()
+        prev_hash = prev_row["event_hash"] if prev_row else None
+        
+        # Create event data
+        event_data = {
+            "case_id": case_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "actor": actor,
+            "event_type": event_type,
+            "payload": payload,
+            "prev_hash": prev_hash,
+        }
+        
+        # Calculate event hash
+        event_json = json.dumps(event_data, sort_keys=True, default=str)
+        event_hash = hashlib.sha256(event_json.encode()).hexdigest()
+        
+        # Insert audit event
+        cursor.execute(
+            """
+            INSERT INTO audit_events 
+            (case_id, timestamp, actor, event_type, payload_json, prev_hash, event_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                case_id,
+                event_data["timestamp"],
+                actor,
+                event_type,
+                json.dumps(payload, sort_keys=True, default=str),
+                prev_hash,
+                event_hash,
             )
-            prev_row = cursor.fetchone()
-            prev_hash = prev_row["event_hash"] if prev_row else None
-            
-            # Create event data
-            event_data = {
-                "case_id": case_id,
-                "timestamp": datetime.utcnow().isoformat(),
-                "actor": actor,
-                "event_type": event_type,
-                "payload": payload,
-                "prev_hash": prev_hash,
-            }
-            
-            # Calculate event hash
-            event_json = json.dumps(event_data, sort_keys=True, default=str)
-            event_hash = hashlib.sha256(event_json.encode()).hexdigest()
-            event_data["event_hash"] = event_hash
-            
-            # Insert audit event
-            cursor.execute(
-                """
-                INSERT INTO audit_events 
-                (case_id, timestamp, actor, event_type, payload_json, prev_hash, event_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    case_id,
-                    event_data["timestamp"],
-                    actor,
-                    event_type,
-                    json.dumps(payload),
-                    prev_hash,
-                    event_hash,
-                )
-            )
-            
-            conn.commit()
-            
-        finally:
-            conn.close()
+        )

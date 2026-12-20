@@ -2,9 +2,10 @@
 Approval workflow schemas for the refund processing system.
 """
 from datetime import datetime
+from decimal import Decimal
 from enum import Enum
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 class ApprovalTier(str, Enum):
     """Approval tiers for segregation of duties."""
@@ -53,10 +54,11 @@ class PendingApproval(BaseModel):
     reason_code: str = Field(..., description="Reason code")
     decision_state: str = Field(..., description="Decision state")
     
+    @computed_field
     @property
-    def amount_decimal(self) -> float:
+    def amount_decimal(self) -> Decimal:
         """Amount as decimal."""
-        return self.amount_cents / 100.0
+        return Decimal(self.amount_cents) / 100
 
 class ApprovalDecisionInput(BaseModel):
     """Approval decision input."""
@@ -84,10 +86,11 @@ class ExecutionResult(BaseModel):
     new_cumulative_refunded_cents: int = Field(..., description="New cumulative refunded amount")
     status: str = Field(..., description="Execution status")
     
+    @computed_field
     @property
-    def executed_amount_decimal(self) -> float:
+    def executed_amount_decimal(self) -> Decimal:
         """Executed amount as decimal."""
-        return self.executed_amount_cents / 100.0
+        return Decimal(self.executed_amount_cents) / 100
 
 class IdempotencyKeyInput(BaseModel):
     """Idempotency key input for POST endpoints."""

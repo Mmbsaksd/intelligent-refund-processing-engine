@@ -153,21 +153,31 @@ CREATE INDEX IF NOT EXISTS idx_payments_customer_id ON payments(customer_id);
 CREATE INDEX IF NOT EXISTS idx_payments_payment_id ON payments(payment_id);
 CREATE INDEX IF NOT EXISTS idx_refund_cases_payment_id ON refund_cases(payment_id);
 CREATE INDEX IF NOT EXISTS idx_refund_cases_status ON refund_cases(status);
+
+-- Policy Section 8: Unique open case per (payment_id, reason_code)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_open_case 
+ON refund_cases(payment_id, reason_code) WHERE status = 'OPEN';
+
 CREATE INDEX IF NOT EXISTS idx_approval_requests_case_id ON approval_requests(case_id);
 CREATE INDEX IF NOT EXISTS idx_approval_requests_status ON approval_requests(status);
 CREATE INDEX IF NOT EXISTS idx_audit_events_case_id ON audit_events(case_id);
 CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp ON audit_events(timestamp);
+CREATE INDEX IF NOT EXISTS idx_audit_events_event_id ON audit_events(event_id);
 
--- Trigger to update updated_at timestamp on refund_cases
+-- Trigger to update updated_at timestamp on refund_cases (preserve ISO-8601)
 CREATE TRIGGER IF NOT EXISTS update_refund_cases_timestamp 
 AFTER UPDATE ON refund_cases
+FOR EACH ROW
+WHEN OLD.updated_at = NEW.updated_at  -- Only update if not already updated
 BEGIN
-    UPDATE refund_cases SET updated_at = CURRENT_TIMESTAMP WHERE case_id = NEW.case_id;
+    UPDATE refund_cases SET updated_at = datetime('now') WHERE case_id = NEW.case_id;
 END;
 
--- Trigger to update updated_at timestamp on approval_requests
+-- Trigger to update updated_at timestamp on approval_requests (preserve ISO-8601)
 CREATE TRIGGER IF NOT EXISTS update_approval_requests_timestamp 
 AFTER UPDATE ON approval_requests
+FOR EACH ROW
+WHEN OLD.updated_at = NEW.updated_at  -- Only update if not already updated
 BEGIN
-    UPDATE approval_requests SET updated_at = CURRENT_TIMESTAMP WHERE approval_id = NEW.approval_id;
+    UPDATE approval_requests SET updated_at = datetime('now') WHERE approval_id = NEW.approval_id;
 END;

@@ -92,6 +92,7 @@ class GuardrailViolation(BaseModel):
     description: str = Field(..., description="Violation description")
     severity: str = Field(..., description="Violation severity")
     override_allowed: bool = Field(default=False, description="Whether override is allowed")
+    target_state: Optional[DecisionState] = Field(None, description="Target decision state for this violation")
 
 class GuardrailResult(BaseModel):
     """Guardrail engine result."""

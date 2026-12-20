@@ -14,7 +14,10 @@ from api import auth, payments, evidence, refunds, approvals
 from db.connection import get_db_connection
 
 logger = logging.getLogger(__name__)
-REQUIRED_TABLES = {"users", "customers", "payments", "refund_cases", "approval_requests", "audit_events"}
+REQUIRED_TABLES = {
+    "users", "customers", "payments", "refund_cases", 
+    "approval_requests", "audit_events", "idempotency_keys"
+}
 
 
 @asynccontextmanager

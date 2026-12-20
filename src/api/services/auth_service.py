@@ -3,9 +3,10 @@ Authentication and authorization service for JWT tokens, RBAC, and user manageme
 """
 import hashlib
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 from jose import jwt
+from pydantic import ValidationError
 from db.connection import get_db_connection
 from config import settings
 from schemas.auth import AuthContext, Token, TokenData, UserRole
@@ -93,8 +94,8 @@ class AuthService:
             "user_id": user_data["user_id"],
             "role": user_data["role"],
             "linked_customer_id": user_data.get("linked_customer_id"),
-            "iat": datetime.utcnow(),
-            "exp": datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+            "iat": datetime.now(timezone.utc),
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
         }
         
         # Create token
@@ -130,7 +131,7 @@ class AuthService:
                 role=UserRole(payload.get("role")),
                 linked_customer_id=payload.get("linked_customer_id"),
             )
-        except jwt.JWTError:
+        except (jwt.JWTError, ValueError, KeyError, TypeError, ValidationError):
             return None
     
     @staticmethod

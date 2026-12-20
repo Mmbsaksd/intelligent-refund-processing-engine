@@ -35,7 +35,7 @@ class Channel(str, Enum):
     WEB = "WEB"
     BRANCH = "BR"
     API = "API"
-    REMITTANCE = "RM"
+    RELATIONSHIP_MANAGER = "RM"
 
 class PaymentType(str, Enum):
     """Payment type codes."""
@@ -117,11 +117,13 @@ class PaymentDetails(BaseModel):
     @property
     def usd_equivalent(self) -> Decimal:
         """USD equivalent amount."""
+        if self.currency.upper() == "USD":
+            return self.amount_decimal
         return Decimal(self.fx_reference_rate) * self.amount_decimal
     
     def mask_for_ai_agent(self) -> "PaymentDetails":
         """Return a masked version for AI agent access."""
-        masked = self.copy()
+        masked = self.model_copy()
         # Mask beneficiary information
         if masked.beneficiary_id:
             masked.beneficiary_id = f"XXXX-{masked.beneficiary_id[-4:]}" if len(masked.beneficiary_id) > 4 else "XXXX"
