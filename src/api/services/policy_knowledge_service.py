@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 from src.retrieval.pipeline import RetrievalPipeline
 from src.retrieval.schemas import RetrievalRequest, RetrievalStatus
@@ -10,7 +11,7 @@ class PolicyKnowledgeService:
         query: str,
         top_k: int,
         authorization_context: dict[str, str] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         pipeline = RetrievalPipeline()
         try:
             response = pipeline.execute(
@@ -38,12 +39,15 @@ class PolicyKnowledgeService:
                     }
                     for source in response.sources
                 ],
+                "retrieval_mode": getattr(response, "retrieval_mode", "hybrid"),
+                "partial_retrieval": bool(getattr(response, "partial_retrieval", False)),
+                "diagnostics": dict(getattr(response, "diagnostics", {}) or {}),
             }
         finally:
             pipeline.close()
 
     @staticmethod
-    def ingest_file(path: Path) -> dict:
+    def ingest_file(path: Path) -> dict[str, Any]:
         from src.ingestion.pipeline import IngestionPipeline
 
         pipeline = IngestionPipeline()
@@ -51,3 +55,14 @@ class PolicyKnowledgeService:
             return pipeline.ingest_file(path)
         finally:
             pipeline.close()
+
+    @staticmethod
+    def inspect_graph_schema() -> dict[str, Any]:
+        from src.knowledge_graph.store import Neo4jKnowledgeStore
+
+        store = Neo4jKnowledgeStore()
+        try:
+            store.verify_connection()
+            return store.inspect_schema()
+        finally:
+            store.close()

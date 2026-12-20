@@ -1,114 +1,122 @@
 # Intelligent Refund Processing Engine
 
-## Backend quick start
+A full-stack banking refund operations platform combining a React operations dashboard, a FastAPI backend with deterministic Policy v0.4 guardrails, SQLite operational storage, Neo4j knowledge/vector/full-text search, and centralized OpenAI LLM integration.
 
-For architecture, roles, workflow, data loading, and operational limitations, see [the backend implementation guide](docs/backend_implementation.md).
+## What It Does
 
-For the policy comparison, verified behavior, and remediation priorities, see [the policy alignment gap assessment](docs/policy_alignment_gaps.md).
+Customers and bank operations staff submit and review refund requests against executed payments. The engine:
+1. Validates the request deterministically using Policy v0.4 rules (matrix support, jurisdiction/sanctions, fraud risk, purpose overrides, bank business-day windows, cumulative FX ceilings, settlement return confirmation, and evidence gating).
+2. Retrieves cited, advisory banking policy guidance from Neo4j using hybrid vector + full-text Reciprocal Rank Fusion (RRF) and bounded knowledge-graph enrichment.
+3. Enforces human approval tiers (Maker → Checker → Manager / Compliance Clearance) with strict segregation of duties (SoD).
+4. Executes approved refunds **only** through a controlled local simulator and records every action in an append-only SHA-256 hash-chained audit trail.
 
-The backend lives in `src/api`. Install the graph, retrieval, and backend dependencies, set a local JWT secret and demo password, then start the app from the repository root:
+> **Authority boundary:** The LLM is strictly advisory/explanatory. It can never approve, reject, confirm counterparty returns, or execute a refund.
+
+## Main Features
+
+- **11-Screen React Dashboard:** Login, Operations Dashboard, Payments, Create Refund, Refund Cases, Refund Case Details, Approval Queue, Policy Assistant, Policy Admin, Audit History, and Users & Roles.
+- **Role-Based Access Control (6 roles):** `CUSTOMER`, `OPS_MAKER`, `OPS_CHECKER`, `OPS_MANAGER`, `COMPLIANCE_OFFICER`, `AI_AGENT_SERVICE` with JWT authentication and Anti-IDOR checks.
+- **Deterministic Refund Guardrails:** Pure-Python Policy v0.4 engine using `Decimal` and integer cents.
+- **Hybrid Policy RAG:** Local MiniLM (384-dim) vector search + Neo4j full-text keyword search + RRF fusion + bounded graph enrichment + FIBO alignment + prompt-injection isolation.
+- **Resilient Partial Retrieval:** Automatically falls back to healthy channel if vector or keyword search fails.
+- **Controlled Ingestion Admin:** Async background upload queue (PDF/DOCX/XLSX/XLSM) backed by SQLite `ingestion_jobs` tracking and read-only Neo4j schema inspection.
+- **Centralized OpenAI Integration:** Single client factory (`src/llm/client.py`) with timeout, exponential-backoff retries, structured extraction validation, and refusal/truncation checks.
+
+## Technology Stack
+
+- **Frontend:** React 19, TypeScript, Vite 6, Tailwind CSS 4, React Router, Lucide Icons, Vitest
+- **Backend:** Python 3.11+, FastAPI, Pydantic v2, SQLite (WAL mode), `python-jose` (JWT)
+- **Knowledge & AI:** Neo4j Aura / 5.18+, `sentence-transformers/all-MiniLM-L6-v2` (384-dim CPU), OpenAI (`gpt-4o-mini` via `langchain-openai`), PyMuPDF, `python-docx`, `openpyxl`, `truststore`
+
+## Architecture & Documentation
+
+- [docs/architecture.md](docs/architecture.md) — Plain-language architecture and end-to-end flows.
+- [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — Step-by-step usage guide for every screen.
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — Required vs optional `.env` variables and defaults.
+- [docs/api-reference.md](docs/api-reference.md) — REST endpoint reference.
+- [docs/backend_implementation.md](docs/backend_implementation.md) — Backend services, roles, and data model details.
+- [docs/embedding_migration.md](docs/embedding_migration.md) — Safe MiniLM (384-dim) → OpenAI `text-embedding-3-small` (1536-dim) migration runbook.
+- [docs/neo4j-graph-model.md](docs/neo4j-graph-model.md) — Neo4j node/relationship model.
+- [docs/policy_alignment_gaps.md](docs/policy_alignment_gaps.md) — Historical Policy v0.4 gap review.
+
+## Prerequisites
+
+- **Python** 3.11+ and **`uv`**
+- **Node.js** 20+ and **npm**
+- **External services for live policy RAG & ingestion:**
+  - Neo4j 5.18+ or Neo4j Aura instance
+  - OpenAI API key (`OPENAI_API_KEY`)
+  *(Core refund operations, guardrails, approvals, simulator, and audit work offline with SQLite only.)*
+
+## Installation
+
+### 1. Backend & Knowledge Dependencies (Windows PowerShell)
 
 ```powershell
-python -m pip install -e ".[embeddings,gemini]"
-python -m pip install -r src/api/requirements.txt
-$env:JWT_SECRET = "replace-with-a-long-random-secret"
-$env:DEMO_PASSWORD = "choose-a-local-demo-password"
-python -m uvicorn --app-dir src/api main:app --reload
+cd F:\hackthon_working\intelligent-refund-processing-engine
+uv sync --extra embeddings --extra api --extra dev --native-tls
 ```
 
-Startup initializes SQLite in WAL mode, creates the schema, and seeds the six demo roles plus a demo customer/payment. Use the `DEMO_PASSWORD` value for all seeded accounts. For local Excel imports, run `python -m scripts.load_data --workbook <path>` from `src/api`; sheets named `customers` and `payments` must use the exact column names in the database schema.
-
-To load the supplied synthetic dataset into the configured SQLite database, run from `src/api`:
+### 2. Frontend Dependencies
 
 ```powershell
-python -m scripts.load_data --sample-dir ..\..\sample
+cd F:\hackthon_working\intelligent-refund-processing-engine\frontend
+npm install
 ```
 
-This imports payment and derived customer records and stores the companion decision examples in `synthetic_test_cases` (not as live refund cases). Missing purpose and beneficiary values remain explicitly missing; missing USD FX rates default to 1, while other missing rates are derived from the supplied USD equivalent. Because the source has no origin-country or KYC fields, origin is set to `US` and synthetic customer profiles use `PENDING` KYC. Conflicting customer segments use a deterministic majority; sanctions, fraud, and legal-freeze indicators are conservatively aggregated.
+## Configuration
 
-The AI agent can use `tools.backend_tools.backend_tools` for customer/payment lookup, evidence checks, policy retrieval with citations, case creation, guardrail validation, and decision proposals. The API also exposes `POST /api/v1/agent/policy/query` for the AI service and authorized operations/compliance staff. `POST /api/v1/policies/ingest` accepts one PDF, DOCX, XLSX, or XLSM file up to 25 MB, stores it under a generated name in `data/policies`, and is restricted to `OPS_MANAGER` and `COMPLIANCE_OFFICER`; agents cannot ingest policy documents. Policy answers are advisory and do not replace deterministic guardrails. Refund execution and human approvals remain restricted to authorized staff; the agent has no payout or approval tool.
-
-For the concrete REST and LangChain wiring sequence, see [Connecting an AI agent](docs/backend_implementation.md#connecting-an-ai-agent).
-
-Policy query and ingestion require reachable Neo4j, an LLM API key, and the local embedding dependencies installed above. These services load lazily; if they are not configured, the policy endpoints return HTTP 503 while the refund API remains available.
-
-Run backend tests from the repository root with `python -m pytest -q`.
-
-## Ingest policy documents into the knowledge graph
-
-The ingestion pipeline accepts PDF, DOCX, XLSX, and XLSM files. Put one or more
-documents in `data/policies` (subdirectories are searched too), or pass a
-specific file or directory path to the command.
-
-### Configure and install
-
-Requirements: Python 3.11+ and Neo4j 5.18+. Configure an OpenAI or Gemini API
-key for extraction. With `LLM_PROVIDER=auto`, OpenAI is preferred when its key
-is present; Gemini is used if OpenAI has no key, and is the fallback for OpenAI
-API errors when both keys are configured. The default embedding model runs
-locally on CPU; its first use downloads the model.
+Copy `.env.example` to `.env` and fill in your credentials (never commit `.env`):
 
 ```powershell
-uv sync --system-certs --extra embeddings --extra gemini --extra dev
 Copy-Item .env.example .env
 ```
 
-Edit `.env` and set `NEO4J_PASSWORD` and at least one of `OPENAI_API_KEY` or
-`GEMINI_API_KEY`. To force a provider, set `LLM_PROVIDER=openai` or
-`LLM_PROVIDER=gemini`; the default `auto` prefers OpenAI when both keys exist.
-Start Neo4j and make sure the configured Bolt address is reachable.
+See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for the full required vs optional variable list.
 
-### Run ingestion
+## Starting the Application
+
+**Terminal 1 — FastAPI Backend:**
+```powershell
+cd F:\hackthon_working\intelligent-refund-processing-engine
+.\.venv\Scripts\python.exe -m uvicorn --app-dir src/api main:app --reload
+```
+
+**Terminal 2 — React Frontend:**
+```powershell
+cd F:\hackthon_working\intelligent-refund-processing-engine\frontend
+npm run dev
+```
+
+### URLs
+- **Frontend UI:** `http://localhost:5173`
+- **Backend API:** `http://127.0.0.1:8000`
+- **Swagger API Docs:** `http://127.0.0.1:8000/docs`
+- **Liveness Probe:** `http://127.0.0.1:8000/health/live`
+- **Readiness Probe:** `http://127.0.0.1:8000/health/ready`
+
+Seeded demo accounts (`customer_demo`, `ops_maker`, `ops_checker`, `ops_manager`, `compliance_officer`, `ai_agent_service`) use your configured `DEMO_PASSWORD`.
+
+## Running Tests
 
 ```powershell
-# Ingest all supported files under data/policies
-uv run ingest-policies
+# Backend, knowledge graph, retrieval, OpenAI client, and E2E refund workflow tests
+cd F:\hackthon_working\intelligent-refund-processing-engine
+.\.venv\Scripts\python.exe -m compileall -q config src tests
+.\.venv\Scripts\python.exe -m pytest -q
 
-# Or pass a particular file or directory
-uv run ingest-policies "data/policies/refund-policy.pdf"
-uv run ingest-policies "C:\path\to\policy-folder"
-
-# Equivalent module invocation
-uv run python -m src.ingestion "data/policies"
+# Frontend typecheck, production build, and Vitest
+cd F:\hackthon_working\intelligent-refund-processing-engine\frontend
+npm run typecheck
+npm run build
+npm test
 ```
 
-The command reports how many source records and chunks were indexed. PDF
-ingestion extracts selectable text; scanned/image-only PDFs need OCR before
-ingestion. The configured chat model makes one extraction request per chunk.
-Gemini requests are paced below the free-tier limit of 15 requests per minute,
-so large ingestions can take several seconds per chunk.
-Before Neo4j writes, the ingestion pipeline aligns reviewed entity types to
-versioned FIBO classes. Currently `Bank` is aligned; refund-specific concepts
-remain in the local graph vocabulary until their mappings are reviewed.
+## Troubleshooting
 
-### Ask a refund question
-
-After ingestion, query the indexed chunks and their linked graph entities:
-
-```powershell
-uv run query-refund "How long do debit card refunds take?"
-uv run query-refund "What conditions apply to a refund?" --top-k 8
-```
-
-The retriever combines Neo4j vector and full-text results, adds mentioned
-entities and their relationships, then asks the configured chat model to answer
-with source labels. `answer` and the supporting source chunks are returned as
-JSON.
-
-### Check the resulting graph
-
-In Neo4j Browser, try:
-
-```cypher
-MATCH (d:Document)-[:HAS_CHUNK]->(c:Chunk)
-OPTIONAL MATCH (c)-[:MENTIONS]->(e:BankingEntity)
-RETURN d.name, c.locator, c.chunk_index, e.name, e.entity_type
-LIMIT 50
-```
-
-To run the offline tests (they mock Neo4j and OpenAI and do not require live
-services):
-
-```powershell
-uv run pytest
-```
+- **Neo4j Aura TLS error on Windows (`self-signed certificate in certificate chain`):** `src/llm/client.py` automatically injects the OS root CA store via `truststore`. Ensure `truststore` is installed (`--extra api`).
+- **`/health/ready` shows `embeddings: not_installed`:** Run `uv sync --extra embeddings --extra api --extra dev --native-tls`.
+- **First Policy Assistant query takes ~20–30 seconds:** Cold-start CPU loading of `all-MiniLM-L6-v2`. Subsequent Neo4j queries typically complete in under 400 ms.
+- **CORS errors in browser:** Confirm your frontend origin is listed in `BACKEND_CORS_ORIGINS`.
+- **Embedding dimension mismatch error:** Do not change `EMBEDDING_PROVIDER` or `EMBEDDING_DIMENSIONS` on a populated database without following [docs/embedding_migration.md](docs/embedding_migration.md).
+- **Production startup failure:** When `APP_ENV=production`, `JWT_SECRET` must be at least 32 characters (not the dev default), `SEED_DEMO_DATA` must be `false`, and `BACKEND_CORS_ORIGINS` must not contain `*`.

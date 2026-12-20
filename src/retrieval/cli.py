@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from config.settings import settings
+from src.graph_settings import settings
 
 from .pipeline import RetrievalPipeline
 

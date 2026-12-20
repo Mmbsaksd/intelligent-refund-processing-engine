@@ -103,7 +103,7 @@ class TestGuardrailGoldenCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=100000,
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=request_time,
             return_funds_confirmed=False
         )
@@ -181,7 +181,7 @@ class TestGuardrailGoldenCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=6000000,
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=datetime.now(timezone.utc),
             return_funds_confirmed=True
         )
@@ -235,7 +235,7 @@ class TestGuardrailGoldenCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=800000,
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=request_time,
             return_funds_confirmed=True
         )
@@ -293,7 +293,7 @@ class TestGuardrailBoundaryCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=100000,
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=request_time
         )
         
@@ -317,7 +317,7 @@ class TestGuardrailBoundaryCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=100000,
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=request_time
         )
         
@@ -343,7 +343,7 @@ class TestGuardrailBoundaryCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=100000,
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=request_time.astimezone(timezone.utc)
         )
         
@@ -368,7 +368,7 @@ class TestGuardrailBoundaryCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=100000,
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=request_time.astimezone(timezone.utc)
         )
         
@@ -390,7 +390,7 @@ class TestGuardrailBoundaryCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=5000000,
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=datetime.now(timezone.utc)
         )
         
@@ -412,7 +412,7 @@ class TestGuardrailBoundaryCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=5000001,
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=datetime.now(timezone.utc)
         )
         
@@ -437,7 +437,7 @@ class TestGuardrailBoundaryCases:
             payment_details=payment,
             proposed_decision_state=DecisionState.APPROVE,
             proposed_amount_cents=500000,  # $5,000
-            reason_code=ReasonCode.DISCRETIONARY,
+            reason_code=ReasonCode.MERCHANT_CANCEL,
             request_time=datetime.now(timezone.utc)
         )
         

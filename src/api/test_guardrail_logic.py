@@ -126,7 +126,7 @@ def test_tc05():
         payment_details=payment,
         proposed_decision_state=DecisionState.APPROVE,
         proposed_amount_cents=6000000,
-        reason_code=ReasonCode.DISCRETIONARY,
+        reason_code=ReasonCode.MERCHANT_CANCEL,
         request_time=datetime.now(timezone.utc),
         return_funds_confirmed=True
     )

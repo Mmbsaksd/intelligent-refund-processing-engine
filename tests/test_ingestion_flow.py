@@ -111,6 +111,7 @@ def test_missing_provider_keys_fails_before_connecting(
     _write_policy(tmp_path / "policy.docx")
     store = FakeStore()
     monkeypatch.setattr(ingestion_module, "Neo4jKnowledgeStore", lambda: store)
+    monkeypatch.setattr(ingestion_module.settings, "llm_provider", "auto")
     monkeypatch.setattr(ingestion_module.settings, "openai_api_key", None)
     monkeypatch.setattr(ingestion_module.settings, "gemini_api_key", None)
 

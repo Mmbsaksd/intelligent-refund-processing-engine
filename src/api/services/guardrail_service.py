@@ -30,7 +30,9 @@ class DeterministicGuardrailService:
         reason_code: ReasonCode,
         rule_ids: Optional[List[str]] = None,
         request_time: Optional[datetime] = None,
-        return_funds_confirmed: bool = False
+        return_funds_confirmed: bool = False,
+        evidence_refs: Optional[List[str]] = None,
+        require_evidence: bool = False,
     ) -> GuardrailResult:
         """
         Run deterministic guardrails on a proposed decision.
@@ -44,6 +46,9 @@ class DeterministicGuardrailService:
             rule_ids: Optional policy rule IDs
             request_time: Request timestamp (defaults to now if None)
             return_funds_confirmed: Whether return funds are confirmed
+            evidence_refs: Attached evidence references
+            require_evidence: When True, APPROVE requires non-empty evidence_refs
+                for evidence-gated reason codes (GAP-03)
             
         Returns:
             Guardrail result with violations and final decision
@@ -93,7 +98,20 @@ class DeterministicGuardrailService:
                 permitted_amount_cents
             )
         
-        # 3. Purpose overrides (REF-PUR-03, REF-PUR-04, REF-PUR-05, REF-PUR-06)
+        # 2.5 Policy matrix gate (GAP-01): fail closed on unsupported type/channel pairs
+        matrix_violation = DeterministicGuardrailService._check_matrix_support(
+            payment_details.type_code.value, payment_details.channel.value
+        )
+        if matrix_violation:
+            violations.append(matrix_violation)
+            final_decision_state = DecisionState.REJECT
+            return DeterministicGuardrailService._build_result(
+                False, final_decision_state, violations, calculated_deadline,
+                usd_equivalent, required_approval_tier, human_approval_required,
+                permitted_amount_cents
+            )
+
+        # 3. Purpose overrides (REF-PUR-01, REF-PUR-03, REF-PUR-04, REF-PUR-05, REF-PUR-06)
         purpose_result = DeterministicGuardrailService._check_purpose_overrides(
             payment_details.purpose_code.value, reason_code
         )
@@ -167,6 +185,22 @@ class DeterministicGuardrailService:
                     # Don't downgrade from REJECT to PENDING_COUNTERPARTY
                     if final_decision_state != DecisionState.REJECT:
                         final_decision_state = settlement_result["target_state"]
+
+        # 6.5 Evidence gate (GAP-03): require supporting evidence before APPROVE
+        if (
+            require_evidence
+            and final_decision_state == DecisionState.APPROVE
+            and reason_code.value in settings.EVIDENCE_REQUIRED_REASONS
+            and not (evidence_refs and len(evidence_refs) > 0)
+        ):
+            violations.append(GuardrailViolation(
+                rule_id="REF-EVID-01",
+                description=f"Supporting evidence is required before approving {reason_code.value}",
+                severity="BLOCKING",
+                override_allowed=True,
+                target_state=DecisionState.PENDING_EVIDENCE
+            ))
+            final_decision_state = DecisionState.PENDING_EVIDENCE
         
         # 7. Partial refund requires approval
         if financial_result["partial_refund"]:
@@ -288,6 +322,34 @@ class DeterministicGuardrailService:
                     override_allowed=True,  # Compliance can override
                     target_state=DecisionState.REFER_COMPLIANCE
                 ))
+            # GAP-07: Account status, KYC status, and fraud-risk screening
+            if customer.account_status.value in {"FROZEN", "CLOSED"}:
+                violations.append(GuardrailViolation(
+                    rule_id="REF-ACC-01",
+                    description=f"Customer account status is {customer.account_status.value}",
+                    severity="BLOCKING",
+                    override_allowed=True,
+                    target_state=DecisionState.REFER_COMPLIANCE
+                ))
+            if customer.kyc_status.value in {"REJECTED", "SUSPENDED"}:
+                violations.append(GuardrailViolation(
+                    rule_id="REF-KYC-01",
+                    description=f"Customer KYC status is {customer.kyc_status.value}",
+                    severity="BLOCKING",
+                    override_allowed=True,
+                    target_state=DecisionState.REFER_COMPLIANCE
+                ))
+            if customer.fraud_risk_score >= settings.FRAUD_RISK_THRESHOLD:
+                violations.append(GuardrailViolation(
+                    rule_id="REF-RISK-01",
+                    description=(
+                        f"Customer fraud risk score ({customer.fraud_risk_score:.2f}) "
+                        f"meets escalation threshold ({settings.FRAUD_RISK_THRESHOLD:.2f})"
+                    ),
+                    severity="BLOCKING",
+                    override_allowed=True,
+                    target_state=DecisionState.REFER_COMPLIANCE
+                ))
         else:
             # Customer profile not found - conservative fail-safe approach
             violations.append(GuardrailViolation(
@@ -299,6 +361,26 @@ class DeterministicGuardrailService:
             ))
         
         return violations
+
+    @staticmethod
+    def _check_matrix_support(
+        type_code: str,
+        channel: str,
+    ) -> Optional[GuardrailViolation]:
+        """Fail closed when payment type/channel is absent from the Policy v0.4 matrix (GAP-01)."""
+        has_window = channel in settings.PROCESSING_WINDOWS.get(type_code, {})
+        has_ceiling = channel in settings.FINANCIAL_CEILINGS.get(type_code, {})
+        if not (has_window and has_ceiling):
+            return GuardrailViolation(
+                rule_id="REF-MAT-01",
+                description=(
+                    f"Unsupported payment type/channel combination: {type_code}/{channel}"
+                ),
+                severity="BLOCKING",
+                override_allowed=False,
+                target_state=DecisionState.REJECT,
+            )
+        return None
     
     @staticmethod
     def _check_purpose_overrides(
@@ -309,8 +391,23 @@ class DeterministicGuardrailService:
         violations: List[GuardrailViolation] = []
         target_state: Optional[DecisionState] = None
         
+        # REF-PUR-01: GOODS / SERVICES (GAP-04: restrict discretionary refunds)
+        if purpose_code in {"GOODS", "SERVICES"}:
+            if reason_code.value not in settings.GOODS_SERVICES_ELIGIBLE_REASONS:
+                violations.append(GuardrailViolation(
+                    rule_id="REF-PUR-01",
+                    description=(
+                        f"Discretionary refund ({reason_code.value}) not permitted "
+                        f"for {purpose_code} purpose"
+                    ),
+                    severity="BLOCKING",
+                    override_allowed=False,
+                    target_state=DecisionState.REJECT
+                ))
+                target_state = DecisionState.REJECT
+
         # REF-PUR-03: EDUCATION
-        if purpose_code == "EDUCATION":
+        elif purpose_code == "EDUCATION":
             if reason_code in {
                 ReasonCode.BANK_ERROR, ReasonCode.DUPLICATE_DEBIT,
                 ReasonCode.UNAUTHORIZED, ReasonCode.BENEFICIARY_RETURN,
@@ -422,24 +519,21 @@ class DeterministicGuardrailService:
                 request_time = request_time.replace(tzinfo=timezone.utc)
             request_local = request_time.astimezone(bank_tz)
         
-        # Get window rule
+        # Get window rule (GAP-01: fail closed if missing from policy matrix)
         window_rule = settings.PROCESSING_WINDOWS.get(type_code, {}).get(channel)
         if not window_rule:
             return {
                 "deadline": None,
-                "within_window": True,
-                "target_state": None
+                "within_window": False,
+                "target_state": DecisionState.REJECT
             }
         
         value = window_rule["value"]
         unit = window_rule["unit"]
         
-        # Bank error, duplicate debit, processing error, unauthorized, statutory remedy
-        # get extended window override
-        if reason_code in {
-            ReasonCode.BANK_ERROR, ReasonCode.DUPLICATE_DEBIT,
-            ReasonCode.UNAUTHORIZED,
-        }:
+        # GAP-05: Bank error, duplicate debit, processing error, unauthorized,
+        # and statutory remedy override ordinary customer processing windows.
+        if reason_code.value in settings.DEADLINE_OVERRIDE_REASONS:
             deadline = None
             within_window = True
             target_state = None
@@ -546,18 +640,41 @@ class DeterministicGuardrailService:
                     target_state=None
                 ))
         
-        # REF-FIN-03: Check USD-equivalent ceiling
+        # REF-FIN-03: Check cumulative USD-equivalent ceiling (GAP-01 + GAP-02)
         type_code = payment_details.type_code.value
         channel = payment_details.channel.value
         ceiling = settings.FINANCIAL_CEILINGS.get(type_code, {}).get(channel)
-        
-        if ceiling:
+
+        if ceiling is None:
+            exceeds_ceiling = True
+            violations.append(GuardrailViolation(
+                rule_id="REF-FIN-03",
+                description=(
+                    f"No ceiling configured for {type_code}/{channel}; failing closed"
+                ),
+                severity="BLOCKING",
+                override_allowed=False,
+                target_state=DecisionState.REJECT
+            ))
+        else:
             ceiling_decimal = Decimal(ceiling)
-            if usd_equivalent > ceiling_decimal:
+            cumulative_amount_decimal = (
+                Decimal(payment_details.cumulative_refunded_cents + requested_amount_cents) / 100
+            )
+            if payment_details.currency.upper() == "USD":
+                cumulative_usd_equivalent = cumulative_amount_decimal
+            else:
+                cumulative_usd_equivalent = (
+                    Decimal(payment_details.fx_reference_rate) * cumulative_amount_decimal
+                )
+            if cumulative_usd_equivalent > ceiling_decimal:
                 exceeds_ceiling = True
                 violations.append(GuardrailViolation(
                     rule_id="REF-FIN-03",
-                    description=f"USD equivalent ({usd_equivalent:.2f}) exceeds ceiling ({ceiling:.2f}) for {type_code}/{channel}",
+                    description=(
+                        f"Cumulative USD equivalent ({cumulative_usd_equivalent:.2f}) "
+                        f"exceeds ceiling ({ceiling:.2f}) for {type_code}/{channel}"
+                    ),
                     severity="BLOCKING",
                     override_allowed=False,
                     target_state=DecisionState.REJECT

@@ -52,6 +52,9 @@ def test_ai_agent_can_query_policy_with_sources(monkeypatch):
         "status": "answered",
         "sources": [{"chunk_id": "chunk-1", "source_name": "policy.pdf"}],
         "advisory": True,
+        "retrieval_mode": "hybrid",
+        "partial_retrieval": False,
+        "diagnostics": {},
     }
 
 
@@ -117,11 +120,12 @@ def test_ingestion_is_staff_only_and_returns_ingestion_counts(monkeypatch, tmp_p
         )
 
     assert accepted.status_code == 201, accepted.text
-    assert accepted.json() == {
-        "filename": "refund-policy.pdf",
-        "records": 2,
-        "chunks_indexed": 4,
-    }
+    body = accepted.json()
+    assert body["filename"] == "refund-policy.pdf"
+    assert body["records"] == 2
+    assert body["chunks_indexed"] == 4
+    assert body["status"] == "COMPLETED"
+    assert body["job_id"].startswith("ING-")
     stored_files = list(tmp_path.iterdir())
     assert len(stored_files) == 1
     assert stored_files[0].read_bytes() == b"%PDF-1.7 synthetic"
@@ -206,5 +210,8 @@ def test_policy_query_removes_server_local_paths(monkeypatch):
         "status": "answered",
         "answer": "See source [S1].",
         "sources": [{"chunk_id": "chunk-3"}],
+        "retrieval_mode": "hybrid",
+        "partial_retrieval": False,
+        "diagnostics": {},
     }
     assert pipeline.closed is True

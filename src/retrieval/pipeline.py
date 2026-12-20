@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
 from typing import Any
 
 from pydantic import ValidationError
 
-from config.settings import settings
+from src.graph_settings import settings
+from src.llm import IncompleteResponseError, ModelRefusalError, extract_text_response
 
 from .answerer import RefundAnswerModel
 from .context_builder import ContextBuilder
@@ -24,6 +27,15 @@ logger = logging.getLogger(__name__)
 
 NO_EVIDENCE_ANSWER = (
     "I couldn't find relevant refund policy evidence in the indexed documents."
+)
+_ABSTENTION_PATTERN = re.compile(
+    r"\b(?:does not (?:contain|mention|cover|specify|address|state|provide)|"
+    r"do not (?:contain|mention|cover|specify|address|state|provide)|"
+    r"no (?:relevant )?information (?:about|regarding|on)|"
+    r"not (?:mentioned|covered|specified|addressed|present|included) in the "
+    r"(?:provided|supplied|indexed)|cannot answer (?:this|the) question "
+    r"(?:from|using|based on) the (?:provided|supplied))\b",
+    flags=re.IGNORECASE,
 )
 INVALID_REQUEST_ANSWER = "The retrieval request was invalid."
 GUARDRAIL_REJECTED_ANSWER = "The request was blocked by retrieval guardrails."
@@ -108,14 +120,24 @@ class RetrievalPipeline:
                 guardrail=guardrail,
             )
 
+        started = time.perf_counter()
         merged_sources: dict[str, dict[str, Any]] = {}
         retrieval_failed = False
+        per_query_diagnostics: list[dict[str, Any]] = []
         for retrieval_query in understanding.retrieval_queries:
             try:
-                sources = self.retriever.retrieve(
-                    retrieval_query,
-                    top_k=validated_request.top_k,
-                )
+                if hasattr(self.retriever, "retrieve_with_diagnostics"):
+                    outcome = self.retriever.retrieve_with_diagnostics(
+                        retrieval_query,
+                        top_k=validated_request.top_k,
+                    )
+                    sources = outcome["sources"]
+                    per_query_diagnostics.append(outcome["diagnostics"])
+                else:
+                    sources = self.retriever.retrieve(
+                        retrieval_query,
+                        top_k=validated_request.top_k,
+                    )
             except Exception:
                 retrieval_failed = True
                 logger.exception(
@@ -128,7 +150,27 @@ class RetrievalPipeline:
                 if chunk_id and chunk_id not in merged_sources:
                     merged_sources[chunk_id] = source
 
+        partial_retrieval = any(
+            d.get("partial_retrieval") for d in per_query_diagnostics
+        )
+        modes = {d.get("mode", "hybrid") for d in per_query_diagnostics}
+        if not modes:
+            retrieval_mode = "none" if retrieval_failed else "hybrid"
+        elif "hybrid" in modes:
+            retrieval_mode = "hybrid"
+        elif len(modes) == 1:
+            retrieval_mode = next(iter(modes))
+        else:
+            retrieval_mode = "mixed"
+        diagnostics: dict[str, Any] = {
+            "mode": retrieval_mode,
+            "partial_retrieval": partial_retrieval,
+            "queries_executed": len(understanding.retrieval_queries),
+            "per_query": per_query_diagnostics,
+        }
+
         if not merged_sources:
+            diagnostics["total_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
             return RetrievalResponse(
                 status=(
                     RetrievalStatus.RETRIEVAL_FAILURE
@@ -142,70 +184,112 @@ class RetrievalPipeline:
                 ),
                 query_understanding=understanding,
                 guardrail=guardrail,
+                retrieval_mode=retrieval_mode,
+                partial_retrieval=partial_retrieval,
+                diagnostics=diagnostics,
             )
 
         sources = list(merged_sources.values())
         context = self.context_builder.build(sources)
         if not context.sufficient:
+            diagnostics["total_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
             return RetrievalResponse(
                 status=RetrievalStatus.INSUFFICIENT_EVIDENCE,
                 answer=NO_EVIDENCE_ANSWER,
                 sources=sources,
                 query_understanding=understanding,
                 guardrail=guardrail,
+                retrieval_mode=retrieval_mode,
+                partial_retrieval=partial_retrieval,
+                diagnostics=diagnostics,
             )
 
         if self.answer_model is None:
             self.answer_model = RefundAnswerModel()
+        gen_start = time.perf_counter()
         try:
             response = self.answer_model.invoke([
                 ("system", ANSWER_SYSTEM_PROMPT),
                 (
                     "human",
                     f"Question: {validated_request.query}\n\n"
-                    f"Policy evidence:\n{context.text}",
+                    f"<untrusted_policy_evidence>\n{context.text}\n</untrusted_policy_evidence>",
                 ),
             ])
+            answer = extract_text_response(response)
+        except (ModelRefusalError, IncompleteResponseError) as exc:
+            logger.warning("Answer generation refused or incomplete: %s", type(exc).__name__)
+            diagnostics["generation_ms"] = round((time.perf_counter() - gen_start) * 1000.0, 2)
+            diagnostics["total_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+            return RetrievalResponse(
+                status=RetrievalStatus.GENERATION_FAILURE,
+                answer=GENERATION_FAILURE_ANSWER,
+                error=str(exc),
+                sources=context.sources,
+                query_understanding=understanding,
+                guardrail=guardrail,
+                retrieval_mode=retrieval_mode,
+                partial_retrieval=partial_retrieval,
+                diagnostics=diagnostics,
+            )
         except Exception:
             logger.exception("Answer generation failed")
+            diagnostics["generation_ms"] = round((time.perf_counter() - gen_start) * 1000.0, 2)
+            diagnostics["total_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
             return RetrievalResponse(
                 status=RetrievalStatus.GENERATION_FAILURE,
                 answer=GENERATION_FAILURE_ANSWER,
                 sources=context.sources,
                 query_understanding=understanding,
                 guardrail=guardrail,
+                retrieval_mode=retrieval_mode,
+                partial_retrieval=partial_retrieval,
+                diagnostics=diagnostics,
             )
-
-        content = getattr(response, "content", response)
-        if isinstance(content, str):
-            answer = content
-        elif isinstance(content, list):
-            answer = "\n".join(
-                part.get("text", str(part)) if isinstance(part, dict) else str(part)
-                for part in content
-            )
-        else:
-            answer = str(content)
+        diagnostics["generation_ms"] = round((time.perf_counter() - gen_start) * 1000.0, 2)
 
         output_guardrail = self.output_guardrail.validate(
             answer,
             context.sources,
         )
         if output_guardrail.decision != GuardrailDecision.ALLOW:
+            if (
+                output_guardrail.reason_code == "MISSING_CITATION"
+                and _ABSTENTION_PATTERN.search(answer)
+            ):
+                diagnostics["total_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+                return RetrievalResponse(
+                    status=RetrievalStatus.INSUFFICIENT_EVIDENCE,
+                    answer=answer,
+                    sources=context.sources,
+                    query_understanding=understanding,
+                    guardrail=output_guardrail,
+                    retrieval_mode=retrieval_mode,
+                    partial_retrieval=partial_retrieval,
+                    diagnostics=diagnostics,
+                )
+            diagnostics["total_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
             return RetrievalResponse(
                 status=RetrievalStatus.OUTPUT_VALIDATION_FAILED,
                 answer=OUTPUT_FAILURE_ANSWER,
                 sources=context.sources,
                 query_understanding=understanding,
                 guardrail=output_guardrail,
+                retrieval_mode=retrieval_mode,
+                partial_retrieval=partial_retrieval,
+                diagnostics=diagnostics,
             )
 
+        diagnostics["total_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
         return RetrievalResponse(
             status=RetrievalStatus.ANSWERED,
             answer=answer,
             sources=context.sources,
             query_understanding=understanding,
             guardrail=guardrail,
+            retrieval_mode=retrieval_mode,
+            partial_retrieval=partial_retrieval,
+            diagnostics=diagnostics,
         )
 
     def answer(self, query: str, top_k: int = 5) -> dict[str, Any]:

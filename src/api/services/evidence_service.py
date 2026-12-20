@@ -7,7 +7,11 @@ from typing import Any
 from backend_config import settings
 from services.payment_service import PaymentService
 
-MAX_EVIDENCE_BYTES = 10 * 1024 * 1024
+def _max_evidence_bytes() -> int:
+    return int(settings.MAX_EVIDENCE_UPLOAD_MB) * 1024 * 1024
+
+
+MAX_EVIDENCE_BYTES = _max_evidence_bytes()
 
 
 class EvidenceService:
@@ -19,8 +23,12 @@ class EvidenceService:
     ) -> dict[str, Any]:
         if not PaymentService.get_payment_details(payment_id):
             return {"payment_id": payment_id, "verified": False, "reason": "Payment not found"}
-        if not content or len(content) > MAX_EVIDENCE_BYTES:
-            return {"verified": False, "reason": "Evidence must be between 1 byte and 10 MB"}
+        max_bytes = _max_evidence_bytes()
+        if not content or len(content) > max_bytes:
+            return {
+                "verified": False,
+                "reason": f"Evidence must be between 1 byte and {settings.MAX_EVIDENCE_UPLOAD_MB} MB",
+            }
         extension = Path(file_name).suffix.lower()
         if extension not in {".pdf", ".png"}:
             return {"verified": False, "reason": "Only PDF and PNG evidence is accepted"}
@@ -53,8 +61,12 @@ class EvidenceService:
             resolved_path.relative_to(Path(settings.EVIDENCE_DIR).resolve())
         except (FileNotFoundError, ValueError):
             return {"verified": False, "reason": "Evidence file not found"}
-        if resolved_path.stat().st_size > MAX_EVIDENCE_BYTES:
-            return {"verified": False, "reason": "Evidence exceeds the 10 MB limit"}
+        max_bytes = _max_evidence_bytes()
+        if resolved_path.stat().st_size > max_bytes:
+            return {
+                "verified": False,
+                "reason": f"Evidence exceeds the {settings.MAX_EVIDENCE_UPLOAD_MB} MB limit",
+            }
 
         if resolved_path.suffix.lower() == ".png":
             return {
@@ -85,17 +97,26 @@ class EvidenceService:
             text,
         ) is not None
         transaction_matches = payment_id.casefold() in text.casefold()
+        currency_matches = bool(
+            re.search(rf"\b{re.escape(payment.currency.upper())}\b", text, re.IGNORECASE)
+        )
+        invoice_ref_present = bool(
+            re.search(r"\b(?:INV|INVOICE|RECEIPT)[-\s#:]*[A-Z0-9]+\b", text, re.IGNORECASE)
+        )
         status_matches = payment.payment_status.upper() in {"PAID", "COMPLETED", "SETTLED"} and bool(
             re.search(r"\b(PAID|COMPLETED|SETTLED)\b", text, re.IGNORECASE)
         )
+        verified = transaction_matches and amount_matches and status_matches
         return {
             "payment_id": payment_id,
-            "verified": transaction_matches and amount_matches and status_matches,
+            "verified": verified,
             "matches": {
                 "transaction_id": transaction_matches,
                 "amount": amount_matches,
                 "status": status_matches,
+                "currency": currency_matches,
+                "invoice_reference": invoice_ref_present,
             },
-            "message": "Evidence matches the payment" if transaction_matches and amount_matches and status_matches
+            "message": "Evidence matches the payment" if verified
             else "Evidence does not match all required payment fields",
         }

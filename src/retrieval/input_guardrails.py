@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from config.settings import settings
+from src.graph_settings import settings
 
 from .schemas import GuardrailDecision, GuardrailResult, RetrievalRequest
 

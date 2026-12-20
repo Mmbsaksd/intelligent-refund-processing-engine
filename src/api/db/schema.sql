@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS refund_cases (
     next_action TEXT,
     external_recall_reference TEXT,
     refund_posting_id TEXT,
+    return_funds_confirmed INTEGER DEFAULT 0 CHECK (return_funds_confirmed IN (0, 1)),
     status TEXT DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'CLOSED', 'CANCELLED')),
     version INTEGER DEFAULT 1,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -131,7 +132,8 @@ CREATE TABLE IF NOT EXISTS audit_events (
     event_type TEXT NOT NULL CHECK (event_type IN (
         'CASE_CREATED', 'CASE_LINKED', 'GUARDRAIL_RUN', 'DECISION_PROPOSED',
         'APPROVAL_REQUESTED', 'APPROVAL_DECIDED', 'REFUND_POSTED', 
-        'CASE_CLOSED', 'EVIDENCE_VERIFIED', 'COMPLIANCE_REVIEWED'
+        'CASE_CLOSED', 'EVIDENCE_VERIFIED', 'COMPLIANCE_REVIEWED',
+        'COUNTERPARTY_CONFIRMED'
     )),
     payload_json TEXT NOT NULL,
     prev_hash TEXT,
@@ -168,6 +170,21 @@ CREATE TABLE IF NOT EXISTS synthetic_test_cases (
 );
 CREATE INDEX IF NOT EXISTS idx_synthetic_test_cases_payment_id
 ON synthetic_test_cases(payment_id);
+
+-- Policy ingestion job history (tracks background and synchronous ingestion runs)
+CREATE TABLE IF NOT EXISTS ingestion_jobs (
+    job_id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    stored_filename TEXT NOT NULL,
+    actor_user_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED')),
+    records INTEGER DEFAULT 0,
+    chunks_indexed INTEGER DEFAULT 0,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_created_at ON ingestion_jobs(created_at);
 
 -- Indexes for performance
 CREATE INDEX IF NOT EXISTS idx_payments_customer_id ON payments(customer_id);

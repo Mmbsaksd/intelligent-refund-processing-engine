@@ -60,6 +60,8 @@ class GuardrailArgs(BaseModel):
     proposed_amount: float = Field(gt=0)
     reason_code: str
     rule_ids: list[str] = Field(default_factory=list)
+    evidence_refs: Optional[list[str]] = None
+    return_funds_confirmed: bool = False
 
 
 class SaveDecisionArgs(BaseModel):
@@ -176,6 +178,8 @@ def run_deterministic_guardrails(
     proposed_amount: float,
     reason_code: str,
     rule_ids: list[str],
+    evidence_refs: Optional[list[str]] = None,
+    return_funds_confirmed: bool = False,
 ) -> dict:
     """Validate a proposed refund decision using deterministic policy rules."""
     try:
@@ -188,6 +192,9 @@ def run_deterministic_guardrails(
         amount = Decimal(str(proposed_amount)) * 100
         if amount != amount.to_integral_value():
             return {"ok": False, "error": "Proposed amount must use whole cents"}
+        effective_evidence = (
+            evidence_refs if evidence_refs is not None else (case.evidence_refs or [])
+        )
         result = DeterministicGuardrailService.run_guardrails(
             case_id,
             payment,
@@ -196,6 +203,9 @@ def run_deterministic_guardrails(
             ReasonCode(reason_code),
             rule_ids=rule_ids,
             request_time=case.request_time,
+            return_funds_confirmed=(return_funds_confirmed or case.return_funds_confirmed),
+            evidence_refs=effective_evidence,
+            require_evidence=True,
         )
         return {"ok": True, "guardrails": result.model_dump(mode="json")}
     except Exception as exc:

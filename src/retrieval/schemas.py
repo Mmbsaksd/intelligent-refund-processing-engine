@@ -92,3 +92,6 @@ class RetrievalResponse(BaseModel):
     query_understanding: QueryUnderstanding | None = None
     guardrail: GuardrailResult | None = None
     error: str | None = None
+    retrieval_mode: str = "hybrid"
+    partial_retrieval: bool = False
+    diagnostics: dict[str, Any] = Field(default_factory=dict)

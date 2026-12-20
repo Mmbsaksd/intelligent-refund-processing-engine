@@ -409,13 +409,19 @@ class RefundCaseService:
                 proposed_state = DecisionState(
                     decision_payload.get("decision_state", case.decision_state.value)
                 )
+                effective_evidence_refs = (
+                    evidence_refs if evidence_refs is not None else (case.evidence_refs or [])
+                )
                 guardrail_result = DeterministicGuardrailService.run_guardrails(
                     case_id=case_id,
                     payment_details=payment_details,
                     proposed_decision_state=proposed_state,
                     proposed_amount_cents=case.requested_amount_cents,
                     reason_code=case.reason_code,
-                    request_time=case.request_time
+                    request_time=case.request_time,
+                    return_funds_confirmed=case.return_funds_confirmed,
+                    evidence_refs=effective_evidence_refs,
+                    require_evidence=True,
                 )
                 
                 # Override with guardrail result
@@ -443,6 +449,8 @@ class RefundCaseService:
                 next_action = "Specialist review required"
             elif final_decision_state == DecisionState.PENDING_COUNTERPARTY:
                 next_action = "Obtain counterparty return confirmation"
+            elif final_decision_state == DecisionState.PENDING_EVIDENCE:
+                next_action = "Upload and verify required supporting evidence"
             elif final_decision_state == DecisionState.REJECT:
                 next_action = "Notify customer that the request is not eligible"
             elif required_tier and required_tier != "STANDARD":
@@ -528,6 +536,60 @@ class RefundCaseService:
             conn.commit()
             return True, "Decision proposed successfully", guardrail_result
             
+        finally:
+            conn.close()
+
+    @staticmethod
+    def confirm_counterparty_return(
+        case_id: str,
+        external_recall_reference: str,
+        auth_context: AuthContext,
+        confirmation_note: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[RefundCase]]:
+        """Record human-verified return of externally settled counterparty funds (GAP-06)."""
+        conn = get_db_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.cursor()
+            row = cursor.execute(
+                "SELECT * FROM refund_cases WHERE case_id = ? AND status = 'OPEN'",
+                (case_id,),
+            ).fetchone()
+            if not row:
+                return False, "Case not found or not OPEN", None
+
+            now = datetime.now(timezone.utc).isoformat()
+            cursor.execute(
+                """
+                UPDATE refund_cases
+                SET return_funds_confirmed = 1,
+                    external_recall_reference = ?,
+                    updated_at = ?,
+                    version = version + 1
+                WHERE case_id = ? AND status = 'OPEN' AND version = ?
+                """,
+                (external_recall_reference, now, case_id, row["version"]),
+            )
+            if cursor.rowcount == 0:
+                return False, "Case changed concurrently; retry", None
+
+            AuditService.append_event(
+                conn,
+                case_id,
+                auth_context.user_id,
+                "COUNTERPARTY_CONFIRMED",
+                {
+                    "external_recall_reference": external_recall_reference,
+                    "confirmation_note": confirmation_note,
+                },
+            )
+            conn.commit()
+
+            updated_row = cursor.execute(
+                "SELECT * FROM refund_cases WHERE case_id = ?",
+                (case_id,),
+            ).fetchone()
+            return True, "Counterparty return confirmed", RefundCaseService._row_to_case(updated_row)
         finally:
             conn.close()
     
@@ -664,6 +726,7 @@ class RefundCaseService:
             next_action=row["next_action"],
             external_recall_reference=row["external_recall_reference"],
             refund_posting_id=row["refund_posting_id"],
+            return_funds_confirmed=bool(row["return_funds_confirmed"]) if "return_funds_confirmed" in row.keys() else False,
             status=CaseStatus(row["status"]),
             version=row["version"],
         )

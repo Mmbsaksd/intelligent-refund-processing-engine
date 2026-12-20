@@ -69,6 +69,7 @@ class RefundCase(BaseModel):
     next_action: Optional[str] = Field(None, description="Next action")
     external_recall_reference: Optional[str] = Field(None, description="External recall reference")
     refund_posting_id: Optional[str] = Field(None, description="Refund posting ID")
+    return_funds_confirmed: bool = Field(default=False, description="Whether counterparty return funds have been confirmed")
     status: CaseStatus = Field(default=CaseStatus.OPEN, description="Case status")
     version: int = Field(default=1, description="Optimistic locking version")
     
@@ -143,11 +144,18 @@ class ValidateRequest(BaseModel):
     proposed_amount_cents: int = Field(..., gt=0, description="Proposed amount in cents")
     reason_code: ReasonCode = Field(..., description="Refund reason code")
     rule_ids: Optional[List[str]] = Field(None, description="Policy rule IDs")
+    evidence_refs: Optional[List[str]] = Field(None, description="Optional evidence refs to validate")
+    return_funds_confirmed: bool = Field(default=False, description="Whether counterparty return is confirmed")
 
 class ProposeDecisionRequest(BaseModel):
     """Request to propose a decision."""
     decision_payload: DecisionPayload = Field(..., description="Decision payload")
     evidence_refs: Optional[List[str]] = Field(None, description="Evidence file references")
+
+class ConfirmReturnRequest(BaseModel):
+    """Human-only request to confirm returned counterparty funds."""
+    external_recall_reference: str = Field(..., min_length=1, max_length=120, description="Recall or return settlement reference")
+    confirmation_note: Optional[str] = Field(None, max_length=1000, description="Operator confirmation note")
 
 class AuditTrailResponse(BaseModel):
     """Audit trail response."""

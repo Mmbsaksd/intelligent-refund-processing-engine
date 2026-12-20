@@ -33,9 +33,26 @@ class PolicyQueryResponse(BaseModel):
     answer: str
     sources: list[dict[str, Any]]
     advisory: bool = True
+    retrieval_mode: str = "hybrid"
+    partial_retrieval: bool = False
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 
 class PolicyIngestionResponse(BaseModel):
     filename: str
     records: int
     chunks_indexed: int
+    job_id: str | None = None
+    status: str = "COMPLETED"
+
+
+class PolicyIngestionJob(BaseModel):
+    job_id: str
+    filename: str
+    actor_user_id: str
+    status: str
+    records: int = 0
+    chunks_indexed: int = 0
+    error_message: str | None = None
+    created_at: str
+    updated_at: str

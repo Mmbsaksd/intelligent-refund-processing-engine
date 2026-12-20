@@ -6,9 +6,54 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from schemas.payment import PaymentDetails, CustomerProfile, PaymentResponse, CustomerPaymentQuery
 from schemas.auth import AuthContext, UserRole
 from services.payment_service import PaymentService
-from endpoints.deps import get_current_user, get_payment_for_customer
+from endpoints.deps import get_current_user, get_payment_for_customer, require_roles
+from db.connection import get_db_connection
 
 router = APIRouter()
+
+@router.get("/customers", response_model=List[CustomerProfile])
+async def list_customers(
+    search: Optional[str] = Query(None, description="Search by customer ID or name"),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: AuthContext = Depends(require_roles([
+        UserRole.OPS_MAKER, UserRole.OPS_CHECKER, UserRole.OPS_MANAGER,
+        UserRole.COMPLIANCE_OFFICER, UserRole.AI_AGENT_SERVICE,
+    ])),
+) -> List[CustomerProfile]:
+    """List customers for staff workflows (masked name for AI agent)."""
+    conn = get_db_connection()
+    try:
+        if search:
+            like = f"%{search.strip()}%"
+            rows = conn.execute(
+                "SELECT * FROM customers WHERE customer_id LIKE ? OR full_name LIKE ? "
+                "ORDER BY customer_id LIMIT ?",
+                (like, like, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM customers ORDER BY customer_id LIMIT ?",
+                (limit,),
+            ).fetchall()
+        customers = [
+            CustomerProfile(
+                customer_id=row["customer_id"],
+                full_name=(
+                    row["full_name"][0] + "******"
+                    if current_user.role == UserRole.AI_AGENT_SERVICE and row["full_name"]
+                    else row["full_name"]
+                ),
+                segment=row["segment"],
+                kyc_status=row["kyc_status"],
+                account_status=row["account_status"],
+                sanctions_flag=bool(row["sanctions_flag"]),
+                fraud_risk_score=row["fraud_risk_score"],
+            )
+            for row in rows
+        ]
+        return customers
+    finally:
+        conn.close()
 
 @router.get("/customers/{customer_id}", response_model=CustomerProfile)
 async def get_customer_profile(
@@ -68,6 +113,8 @@ async def get_payment_details(
 @router.get("/payments")
 async def get_customer_payments(
     customer_id: Optional[str] = Query(None, description="Customer ID filter"),
+    search: Optional[str] = Query(None, description="Search by payment ID, customer, or beneficiary"),
+    payment_status: Optional[str] = Query(None, description="Filter by payment status"),
     start_date: Optional[str] = Query(None, description="Start date (ISO format)"),
     end_date: Optional[str] = Query(None, description="End date (ISO format)"),
     channel: Optional[str] = Query(None, description="Channel filter"),
@@ -76,50 +123,78 @@ async def get_customer_payments(
     offset: int = Query(0, ge=0, description="Offset for pagination"),
     current_user: AuthContext = Depends(get_current_user)
 ) -> List[PaymentDetails]:
-    """
-    Get payments with filters.
-    
-    CUSTOMER role can only query own payments.
-    """
+    """Get payments with search & filters. CUSTOMER role is restricted to own payments."""
     from datetime import datetime
-    from schemas.payment import Channel, PurposeCode
-    
-    # Convert query params
-    start_dt = datetime.fromisoformat(start_date) if start_date else None
-    end_dt = datetime.fromisoformat(end_date) if end_date else None
-    channel_enum = Channel(channel) if channel else None
-    purpose_enum = PurposeCode(purpose_code) if purpose_code else None
-    
-    # Anti-IDOR: CUSTOMER can only query own payments
+    from schemas.payment import Channel, PaymentType, PurposeCode, SettlementStatus
+
     if current_user.role == UserRole.CUSTOMER:
         if customer_id and customer_id != current_user.linked_customer_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Not authorized to query other customers' payments"
             )
-        # Force customer_id to linked customer
         customer_id = current_user.linked_customer_id
-    
-    if not customer_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="customer_id is required for this user role"
-        )
-    
-    payments = PaymentService.get_customer_payments(
-        customer_id=customer_id,
-        start_date=start_dt,
-        end_date=end_dt,
-        channel=channel_enum,
-        purpose_code=purpose_enum,
-        limit=limit,
-        offset=offset
-    )
-    
-    # Apply PII masking for AI agents
+
+    clauses: list[str] = []
+    params: list[object] = []
+    if customer_id:
+        clauses.append("customer_id = ?")
+        params.append(customer_id)
+    if search:
+        like = f"%{search.strip()}%"
+        clauses.append("(payment_id LIKE ? OR customer_id LIKE ? OR COALESCE(beneficiary_name, '') LIKE ?)")
+        params.extend([like, like, like])
+    if payment_status:
+        clauses.append("UPPER(payment_status) = ?")
+        params.append(payment_status.strip().upper())
+    if start_date:
+        clauses.append("execution_time >= ?")
+        params.append(datetime.fromisoformat(start_date).isoformat())
+    if end_date:
+        clauses.append("execution_time <= ?")
+        params.append(datetime.fromisoformat(end_date).isoformat())
+    if channel:
+        clauses.append("channel = ?")
+        params.append(Channel(channel).value)
+    if purpose_code:
+        clauses.append("purpose_code = ?")
+        params.append(PurposeCode(purpose_code).value)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    conn = get_db_connection()
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM payments {where_sql} ORDER BY execution_time DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        payments = [
+            PaymentDetails(
+                payment_id=row["payment_id"],
+                customer_id=row["customer_id"],
+                channel=Channel(row["channel"]),
+                type_code=PaymentType(row["type_code"]),
+                purpose_code=PurposeCode(row["purpose_code"]),
+                amount_cents=row["amount_cents"],
+                currency=row["currency"],
+                fx_reference_rate=row["fx_reference_rate"],
+                origin_country=row["origin_country"],
+                destination_country=row["destination_country"],
+                beneficiary_id=row["beneficiary_id"],
+                beneficiary_name=row["beneficiary_name"],
+                execution_time=datetime.fromisoformat(row["execution_time"]),
+                settlement_status=SettlementStatus(row["settlement_status"]),
+                payment_status=row["payment_status"],
+                original_fees_cents=row["original_fees_cents"],
+                cumulative_refunded_cents=row["cumulative_refunded_cents"],
+                policy_version=row["policy_version"],
+            )
+            for row in rows
+        ]
+    finally:
+        conn.close()
+
     if current_user.role == UserRole.AI_AGENT_SERVICE:
         return [p.mask_for_ai_agent() for p in payments]
-    
     return payments
 
 @router.get("/payments/{payment_id}/remaining")

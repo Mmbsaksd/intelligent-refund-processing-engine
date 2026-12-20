@@ -3,6 +3,7 @@ Configuration settings for the refund processing backend.
 """
 from pathlib import Path
 from typing import ClassVar, Literal, TypedDict
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,14 +25,54 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # Runtime environment ('development', 'test', 'production')
+    APP_ENV: str = "development"
+    SEED_DEMO_DATA: bool = True
+
     # JWT Configuration (loaded automatically from env / .env)
     JWT_SECRET: str = "dev-only-secret-change-in-production"
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 480  # 8 hours for hackathon Swagger testing
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=480, ge=1, le=10080)
+
+    def validate_runtime_security(self) -> None:
+        """Fail closed if weak/default secrets, wildcard CORS, or demo seeding are enabled in production."""
+        env = self.APP_ENV.strip().lower()
+        if env in {"production", "prod"}:
+            if (
+                not self.JWT_SECRET
+                or self.JWT_SECRET == "dev-only-secret-change-in-production"
+                or len(self.JWT_SECRET) < 32
+            ):
+                raise RuntimeError(
+                    "JWT_SECRET must be a strong secret (>= 32 chars) in production."
+                )
+            if self.SEED_DEMO_DATA:
+                raise RuntimeError(
+                    "SEED_DEMO_DATA must be disabled in production."
+                )
+            origins = [o.strip() for o in self.BACKEND_CORS_ORIGINS.split(",") if o.strip()]
+            if "*" in origins:
+                raise RuntimeError(
+                    "BACKEND_CORS_ORIGINS must not contain '*' in production."
+                )
 
     # Database Configuration (portable default relative to this module)
     DB_PATH: str = str(BASE_DIR / "hackathon.db")
+    SQLITE_BUSY_TIMEOUT_MS: int = Field(default=5000, ge=100, le=60000)
     EVIDENCE_DIR: str = str(BASE_DIR / "evidence")
+
+    # Upload limits (MB)
+    MAX_POLICY_UPLOAD_MB: int = Field(default=25, ge=1, le=200)
+    MAX_EVIDENCE_UPLOAD_MB: int = Field(default=10, ge=1, le=100)
+
+    # Customer fraud-risk escalation threshold (0.0 - 1.0)
+    FRAUD_RISK_THRESHOLD: float = Field(default=0.7, ge=0.0, le=1.0)
+
+    # Comma-separated CORS origins allowed in local/deployed browser clients
+    BACKEND_CORS_ORIGINS: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "http://localhost:3000,http://127.0.0.1:3000"
+    )
 
     # Application / Static Policy v0.4 Constants (ClassVar -> excluded from env parsing)
     POLICY_VERSION: str = "v0.4"
@@ -94,6 +135,37 @@ class Settings(BaseSettings):
     # Approval tier thresholds in USD equivalent
     STANDARD_TIER_MAX: ClassVar[int] = 50000       # <= $50,000
     MAKER_CHECKER_TIER_MAX: ClassVar[int] = 200000 # > $50,000 to $200,000
+
+    # Reason codes exempt from ordinary customer processing windows (Policy v0.4)
+    DEADLINE_OVERRIDE_REASONS: ClassVar[frozenset[str]] = frozenset({
+        "BANK_ERROR",
+        "DUPLICATE_DEBIT",
+        "UNAUTHORIZED",
+        "PROCESSING_ERROR",
+        "STATUTORY_REMEDY",
+    })
+
+    # Reason codes eligible for GOODS/SERVICES refunds (no discretionary auto-approve)
+    GOODS_SERVICES_ELIGIBLE_REASONS: ClassVar[frozenset[str]] = frozenset({
+        "BANK_ERROR",
+        "DUPLICATE_DEBIT",
+        "UNAUTHORIZED",
+        "BENEFICIARY_RETURN",
+        "MERCHANT_CANCEL",
+        "PROCESSING_ERROR",
+        "STATUTORY_REMEDY",
+    })
+
+    # Reason codes requiring supporting evidence before an APPROVE decision
+    EVIDENCE_REQUIRED_REASONS: ClassVar[frozenset[str]] = frozenset({
+        "BANK_ERROR",
+        "DUPLICATE_DEBIT",
+        "UNAUTHORIZED",
+        "BENEFICIARY_RETURN",
+        "MERCHANT_CANCEL",
+        "PROCESSING_ERROR",
+        "STATUTORY_REMEDY",
+    })
 
     # US Federal Holidays for business day calculations (2025-2027)
     US_FEDERAL_HOLIDAYS: ClassVar[frozenset[str]] = frozenset({

@@ -1,10 +1,26 @@
+# Secrets & local environment
 .env
+.env.local
+.env.*.local
+
+# Python & virtual environments
 .venv/
 *.egg-info/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.coverage
+htmlcov/
+
+# Frontend dependencies & build outputs
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+
+# Local runtime data, databases, uploads, logs & temp files
 /data/policies/*
 !/data/policies/.gitkeep
 src/api/hackathon.db*
 src/api/evidence/
+*.log
+*.tmp

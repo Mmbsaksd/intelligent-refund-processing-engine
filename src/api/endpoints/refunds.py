@@ -2,10 +2,12 @@
 Refund case endpoints for case creation, validation, and execution.
 """
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status, Header
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Header
+from db.connection import get_db_connection
+from services.approval_service import ApprovalService
 from schemas.refund import (
     RefundCase, CaseCreateRequest, GuardrailResult, ValidateRequest,
-    ProposeDecisionRequest, AuditTrailResponse, CaseStatus
+    ProposeDecisionRequest, ConfirmReturnRequest, AuditTrailResponse, CaseStatus
 )
 from schemas.auth import AuthContext, UserRole
 from schemas.approval import ExecutionResult
@@ -17,6 +19,88 @@ from services.simulator_service import SimulatorService, RefundExecutionError
 from endpoints.deps import get_current_user, get_payment_for_customer, require_roles
 
 router = APIRouter()
+
+@router.get("/refunds/cases", response_model=List[RefundCase])
+async def list_refund_cases(
+    case_status: Optional[str] = Query(None, alias="status"),
+    decision_state: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    current_user: AuthContext = Depends(get_current_user),
+) -> List[RefundCase]:
+    """List refund cases with filters (anti-IDOR scoped for CUSTOMER)."""
+    conn = get_db_connection()
+    try:
+        clauses: list[str] = []
+        params: list[object] = []
+        if current_user.role == UserRole.CUSTOMER:
+            clauses.append("p.customer_id = ?")
+            params.append(current_user.linked_customer_id)
+        if case_status:
+            clauses.append("rc.status = ?")
+            params.append(case_status.strip().upper())
+        if decision_state:
+            clauses.append("rc.decision_state = ?")
+            params.append(decision_state.strip().upper())
+        if search:
+            like = f"%{search.strip()}%"
+            clauses.append("(rc.case_id LIKE ? OR rc.payment_id LIKE ? OR rc.reason_code LIKE ?)")
+            params.extend([like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"""
+            SELECT rc.* FROM refund_cases rc
+            JOIN payments p ON p.payment_id = rc.payment_id
+            {where_sql}
+            ORDER BY rc.request_time DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+        return [RefundCaseService._row_to_case(row) for row in rows]
+    finally:
+        conn.close()
+
+@router.get("/refunds/cases/{case_id}")
+async def get_refund_case_detail(
+    case_id: str,
+    current_user: AuthContext = Depends(get_current_user),
+):
+    """Return full case details with payment, approvals, and audit trail."""
+    case = RefundCaseService.get_case_by_id(case_id)
+    if not case:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Case not found",
+        )
+    get_payment_for_customer(case.payment_id, current_user)
+    payment = PaymentService.get_payment_details(case.payment_id, current_user)
+    customer = (
+        None
+        if current_user.role == UserRole.AI_AGENT_SERVICE or payment is None
+        else PaymentService.get_customer_profile(payment.customer_id)
+    )
+    conn = get_db_connection()
+    try:
+        approval_rows = conn.execute(
+            "SELECT * FROM approval_requests WHERE case_id = ? ORDER BY created_at DESC",
+            (case_id,),
+        ).fetchall()
+        approvals = [dict(row) for row in approval_rows]
+    finally:
+        conn.close()
+    approval_summary = ApprovalService.check_case_approval_status(case_id)
+    events = AuditService.get_case_events(case_id)
+    return {
+        "case": case.model_dump(mode="json"),
+        "payment": payment.model_dump(mode="json") if payment else None,
+        "customer": customer.model_dump(mode="json") if customer else None,
+        "approvals": approvals,
+        "approval_summary": approval_summary,
+        "audit_events": events,
+        "hash_chain_valid": AuditService.verify_events(events),
+    }
 
 @router.get("/refunds/by-payment/{payment_id}", response_model=List[RefundCase])
 async def get_refund_cases_by_payment(
@@ -108,7 +192,12 @@ async def validate_refund_decision(
             detail="Payment not found"
         )
     
-    # Run guardrails
+    # Run guardrails (fail-closed evidence + counterparty confirmation)
+    effective_evidence_refs = (
+        validate_request.evidence_refs
+        if validate_request.evidence_refs is not None
+        else (case.evidence_refs or [])
+    )
     result = DeterministicGuardrailService.run_guardrails(
         case_id=case_id,
         payment_details=payment,
@@ -116,10 +205,42 @@ async def validate_refund_decision(
         proposed_amount_cents=validate_request.proposed_amount_cents,
         reason_code=validate_request.reason_code,
         rule_ids=validate_request.rule_ids,
-        request_time=case.request_time
+        request_time=case.request_time,
+        return_funds_confirmed=(
+            validate_request.return_funds_confirmed or case.return_funds_confirmed
+        ),
+        evidence_refs=effective_evidence_refs,
+        require_evidence=True,
     )
     
     return result
+
+@router.post("/refunds/{case_id}/confirm-return", response_model=RefundCase)
+async def confirm_counterparty_return(
+    case_id: str,
+    confirm_request: ConfirmReturnRequest,
+    current_user: AuthContext = Depends(require_roles([
+        UserRole.OPS_MAKER, UserRole.OPS_CHECKER, UserRole.OPS_MANAGER
+    ]))
+) -> RefundCase:
+    """Record confirmed return of externally settled counterparty funds (GAP-06).
+
+    Human-only endpoint: AI_AGENT_SERVICE receives 403 Forbidden.
+    """
+    success, message, updated_case = RefundCaseService.confirm_counterparty_return(
+        case_id=case_id,
+        external_recall_reference=confirm_request.external_recall_reference,
+        auth_context=current_user,
+        confirmation_note=confirm_request.confirmation_note,
+    )
+    if not success or updated_case is None:
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if "not found" in message.lower()
+            else status.HTTP_409_CONFLICT
+        )
+        raise HTTPException(status_code=code, detail=message)
+    return updated_case
 
 @router.post("/refunds/{case_id}/propose-decision")
 async def propose_decision(

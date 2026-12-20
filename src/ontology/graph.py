@@ -5,14 +5,8 @@ from hashlib import md5
 from typing import Any
 
 import httpx
-from langchain_core.documents import Document
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.retrievers import BaseRetriever
-from pydantic import Field
 
-from config import get_llm, get_settings
-
-from processing.schemas import QueryEntities
+from src.graph_settings import settings as _default_settings
 
 ALLOWED_NODES: tuple[str, ...] = (
     "Bank",
@@ -286,7 +280,7 @@ class Neo4jHttpGraph:
 
 def get_neo4j_graph():
     """Create a Neo4j HTTPS Query API graph connection."""
-    settings = get_settings()
+    settings = _default_settings
     if not settings.neo4j_password:
         raise RuntimeError("NEO4J_PASSWORD is not configured in environment or .env.")
     return Neo4jHttpGraph(
@@ -296,16 +290,14 @@ def get_neo4j_graph():
         database=settings.neo4j_database,
     )
 
-def create_entity_fulltext_index(graph=None) -> str:
+def create_entity_fulltext_index(graph=None, index_name: str = "banking_entity_fulltext") -> str:
     """Create a Neo4j 5.11+ full-text index across refund ontology entity nodes."""
-    settings = get_settings()
     g = graph or get_neo4j_graph()
-    idx_name = settings.neo4j_entity_index
     label_union = "|".join(_ENTITY_LABELS_FOR_INDEX)
     cypher = (
-        f"CREATE FULLTEXT INDEX {idx_name} IF NOT EXISTS "
+        f"CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS "
         f"FOR (n:{label_union}) "
         "ON EACH [n.id, n.name, n.policy_id, n.section, n.description]"
     )
     g.query(cypher)
-    return idx_name
+    return index_name

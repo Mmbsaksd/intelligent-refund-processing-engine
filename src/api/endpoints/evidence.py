@@ -28,7 +28,10 @@ async def verify_evidence_document(
     get_payment_for_customer(payment_id, current_user)
     
     if evidence_file is not None:
-        content = await evidence_file.read(10 * 1024 * 1024 + 1)
+        from backend_config import settings as api_settings
+
+        max_bytes = int(api_settings.MAX_EVIDENCE_UPLOAD_MB) * 1024 * 1024
+        content = await evidence_file.read(max_bytes + 1)
         return EvidenceService.store_and_verify(
             payment_id,
             evidence_file.filename or "",
@@ -37,6 +40,6 @@ async def verify_evidence_document(
     if evidence_file_name:
         return EvidenceService.verify(payment_id, evidence_file_name)
     raise HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail="Upload a PDF/PNG or provide a stored evidence filename",
     )

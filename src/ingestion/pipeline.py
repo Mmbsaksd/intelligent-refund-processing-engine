@@ -26,6 +26,7 @@ class IngestionPipeline:
         if not records:
             raise ValueError(f"No supported, text-bearing documents found in {source}")
         settings.validate_llm_credentials()
+        settings.validate_embedding_config()
         chunks = chunk_records(records, settings.chunk_size, settings.chunk_overlap)
         if not chunks:
             raise ValueError(f"No text chunks were produced from {source}")

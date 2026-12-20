@@ -237,6 +237,7 @@ def test_api_refund_lifecycle_enforces_roles_and_execution_idempotency():
                 "channel": "WEB",
                 "requested_amount_cents": 1000,
                 "reason_code": "MERCHANT_CANCEL",
+                "evidence_refs": ["receipt-demo.pdf"],
             },
         )
         assert created.status_code == 200
@@ -250,6 +251,7 @@ def test_api_refund_lifecycle_enforces_roles_and_execution_idempotency():
                 "channel": "WEB",
                 "requested_amount_cents": 1000,
                 "reason_code": "MERCHANT_CANCEL",
+                "evidence_refs": ["receipt-demo.pdf"],
             },
         )
         assert replay.status_code == 200
