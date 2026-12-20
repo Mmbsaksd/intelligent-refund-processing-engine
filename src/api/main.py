@@ -4,14 +4,16 @@ FastAPI main application with SQLite WAL setup, CORS, and router registration.
 import logging
 import sqlite3
 from contextlib import asynccontextmanager, closing
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from config import settings
-from api import auth, payments, evidence, refunds, approvals
+from backend_config import settings
+from endpoints import auth, payments, evidence, refunds, approvals
 from db.connection import get_db_connection
+from scripts.load_data import seed_demo_data
 
 logger = logging.getLogger(__name__)
 REQUIRED_TABLES = {
@@ -22,14 +24,17 @@ REQUIRED_TABLES = {
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Enable persistent WAL mode once on startup and fail fast if DB is unreachable."""
+    """Initialize the persistent schema and verify WAL mode."""
     try:
         with closing(get_db_connection()) as conn:
             journal_mode = conn.execute("PRAGMA journal_mode=WAL;").fetchone()[0]
             if str(journal_mode).upper() != "WAL":
-                logger.warning("SQLite journal mode is %s, expected WAL", journal_mode)
-            else:
-                logger.info("SQLite WAL mode verified")
+                raise RuntimeError(f"SQLite journal mode is {journal_mode}, expected WAL")
+            schema_path = Path(__file__).resolve().parent / "db" / "schema.sql"
+            conn.executescript(schema_path.read_text(encoding="utf-8"))
+            seed_demo_data(conn)
+            conn.commit()
+            logger.info("SQLite WAL mode and schema verified")
     except sqlite3.Error:
         logger.exception("Database initialization failed")
         raise

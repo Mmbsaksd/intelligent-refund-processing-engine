@@ -2,13 +2,14 @@
 Authentication and authorization service for JWT tokens, RBAC, and user management.
 """
 import hashlib
+import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 from jose import jwt
 from pydantic import ValidationError
 from db.connection import get_db_connection
-from config import settings
+from backend_config import settings
 from schemas.auth import AuthContext, Token, TokenData, UserRole
 
 class AuthService:
@@ -28,9 +29,14 @@ class AuthService:
         Returns:
             True if password matches hash
         """
-        # Simple demo hash - in production use proper password hashing
-        hashed = hashlib.sha256(plain_password.encode()).hexdigest()
-        return hashed == hashed_password
+        if hashed_password.startswith("pbkdf2_sha256$"):
+            _, salt, expected = hashed_password.split("$", 2)
+            actual = hashlib.pbkdf2_hmac(
+                "sha256", plain_password.encode(), salt.encode(), 260_000
+            ).hex()
+            return hmac.compare_digest(actual, expected)
+        legacy_hash = hashlib.sha256(plain_password.encode()).hexdigest()
+        return hmac.compare_digest(legacy_hash, hashed_password)
     
     @staticmethod
     def get_password_hash(password: str) -> str:
@@ -43,7 +49,11 @@ class AuthService:
         Returns:
             Hashed password
         """
-        return hashlib.sha256(password.encode()).hexdigest()
+        salt = secrets.token_hex(16)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), salt.encode(), 260_000
+        ).hex()
+        return f"pbkdf2_sha256${salt}${digest}"
     
     @staticmethod
     def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
@@ -121,6 +131,8 @@ class AuthService:
         Returns:
             Token data if valid, None otherwise
         """
+        if not isinstance(token, str) or not token:
+            return None
         try:
             payload = jwt.decode(
                 token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM]
@@ -227,7 +239,7 @@ class AuthService:
     @staticmethod
     def mask_pii_for_ai_agent(data: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Mask PII for AI agent access.
+        Mask PII for AI agent access with comprehensive protection.
         
         Args:
             data: Data containing PII
@@ -235,9 +247,11 @@ class AuthService:
         Returns:
             Data with masked PII
         """
+        import re
+
         masked_data = data.copy()
         
-        # Mask account numbers
+        # Mask beneficiary information
         if "beneficiary_id" in masked_data:
             beneficiary_id = masked_data["beneficiary_id"]
             if beneficiary_id and len(beneficiary_id) > 4:
@@ -245,11 +259,50 @@ class AuthService:
             else:
                 masked_data["beneficiary_id"] = "XXXX"
         
-        # Mask other sensitive fields as needed
-        sensitive_fields = ["account_number", "iban", "swift_code", "routing_number"]
+        # Mask beneficiary name (preserve first letter only)
+        if "beneficiary_name" in masked_data:
+            beneficiary_name = masked_data["beneficiary_name"]
+            if beneficiary_name:
+                parts = beneficiary_name.split()
+                if len(parts) > 0:
+                    masked_data["beneficiary_name"] = f"{parts[0][0]}******" if len(parts[0]) > 1 else "X******"
+
+        # Mask customer name
+        if "customer_name" in masked_data:
+            customer_name = masked_data["customer_name"]
+            if customer_name:
+                parts = customer_name.split()
+                if len(parts) > 0:
+                    masked_data["customer_name"] = f"{parts[0][0]}******" if len(parts[0]) > 1 else "X******"
+
+        # Mask full_name in customer profiles
+        if "full_name" in masked_data:
+            full_name = masked_data["full_name"]
+            if full_name:
+                parts = full_name.split()
+                if len(parts) > 0:
+                    masked_data["full_name"] = f"{parts[0][0]}******" if len(parts[0]) > 1 else "X******"
+
+        # Mask other sensitive fields
+        sensitive_fields = [
+            "account_number", "iban", "swift_code", "routing_number",
+            "payment_id", "customer_id", "case_id", "approval_id"
+        ]
+
         for field in sensitive_fields:
             if field in masked_data and masked_data[field]:
-                masked_data[field] = "XXXX"
+                value = str(masked_data[field])
+                # Extract digits and mask all but last 4
+                digits = re.findall(r'\d+', value)
+                if digits:
+                    last_digits = digits[-1]
+                    if len(last_digits) > 4:
+                        masked_data[field] = f"****{last_digits[-4:]}"
+                    else:
+                        masked_data[field] = "****"
+                else:
+                    # No digits, just mask the whole thing
+                    masked_data[field] = "****"
         
         return masked_data
     

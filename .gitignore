@@ -1,0 +1,10 @@
+.env
+.venv/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/data/policies/*
+!/data/policies/.gitkeep
+src/api/hackathon.db*
+src/api/evidence/

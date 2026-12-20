@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Any
 from zoneinfo import ZoneInfo
 from db.connection import get_db_connection
-from config import settings
+from backend_config import settings
 from schemas.refund import (
     GuardrailResult, GuardrailViolation, DecisionState, 
     ReasonCode, Eligibility
@@ -79,6 +79,10 @@ class DeterministicGuardrailService:
         )
         violations.extend(sanctions_violations)
         if sanctions_violations:
+            purpose_result = DeterministicGuardrailService._check_purpose_overrides(
+                payment_details.purpose_code.value, reason_code
+            )
+            violations.extend(purpose_result["violations"])
             final_decision_state = DecisionState.REFER_COMPLIANCE
             required_approval_tier = "COMPLIANCE_CLEARANCE"
             human_approval_required = True
@@ -105,34 +109,7 @@ class DeterministicGuardrailService:
                 permitted_amount_cents
             )
         
-        # 4. Financial principal cap (REF-FIN-01) and USD ceiling (REF-FIN-03)
-        financial_result = DeterministicGuardrailService._check_financial_limits(
-            payment_details, proposed_amount_cents, reason_code
-        )
-        usd_equivalent = financial_result["usd_equivalent"]
-        violations.extend(financial_result["violations"])
-        
-        if financial_result["exceeds_principal"]:
-            final_decision_state = DecisionState.REJECT
-            # HIGHER PRECEDENCE: don't let lower gates override
-            return DeterministicGuardrailService._build_result(
-                False, final_decision_state, violations, calculated_deadline,
-                usd_equivalent, required_approval_tier, human_approval_required,
-                financial_result["permitted_amount_cents"]
-            )
-        
-        if financial_result["exceeds_ceiling"]:
-            final_decision_state = DecisionState.REJECT
-            # HIGHER PRECEDENCE: don't let lower gates override
-            return DeterministicGuardrailService._build_result(
-                False, final_decision_state, violations, calculated_deadline,
-                usd_equivalent, required_approval_tier, human_approval_required,
-                financial_result["permitted_amount_cents"]
-            )
-        
-        permitted_amount_cents = financial_result["permitted_amount_cents"]
-        
-        # 5. Processing window / deadline (REF-TIME-01)
+        # 4. Processing window / deadline (REF-TIME-01)
         deadline_result = DeterministicGuardrailService._calculate_deadline(
             payment_details.type_code.value,
             payment_details.channel.value,
@@ -141,7 +118,8 @@ class DeterministicGuardrailService:
             request_time
         )
         calculated_deadline = deadline_result["deadline"]
-        if not deadline_result["within_window"]:
+        deadline_blocked = not deadline_result["within_window"]
+        if deadline_blocked:
             violations.append(GuardrailViolation(
                 rule_id="REF-TIME-01",
                 description=f"Request outside processing window. Deadline was {calculated_deadline}",
@@ -150,7 +128,33 @@ class DeterministicGuardrailService:
                 target_state=deadline_result["target_state"]
             ))
             final_decision_state = deadline_result["target_state"]
-            # Continue to check lower gates but don't downgrade this state
+
+        # 5. Financial principal cap (REF-FIN-01) and USD ceiling (REF-FIN-03)
+        financial_result = DeterministicGuardrailService._check_financial_limits(
+            payment_details, proposed_amount_cents, reason_code
+        )
+        usd_equivalent = financial_result["usd_equivalent"]
+        violations.extend(financial_result["violations"])
+
+        if financial_result["exceeds_principal"]:
+            if not deadline_blocked:
+                final_decision_state = DecisionState.REJECT
+            return DeterministicGuardrailService._build_result(
+                False, final_decision_state, violations, calculated_deadline,
+                usd_equivalent, required_approval_tier, human_approval_required,
+                financial_result["permitted_amount_cents"]
+            )
+
+        if financial_result["exceeds_ceiling"]:
+            if not deadline_blocked:
+                final_decision_state = DecisionState.REJECT
+            return DeterministicGuardrailService._build_result(
+                False, final_decision_state, violations, calculated_deadline,
+                usd_equivalent, required_approval_tier, human_approval_required,
+                financial_result["permitted_amount_cents"]
+            )
+
+        permitted_amount_cents = financial_result["permitted_amount_cents"]
         
         # 6. External settlement / recall gate (REF-SET-01)
         if payment_details.settlement_status.value == "SETTLED":
@@ -174,9 +178,16 @@ class DeterministicGuardrailService:
             required_approval_tier = approval_result["tier"]
             if approval_result["human_approval_required"]:
                 human_approval_required = True
+            if (
+                financial_result["partial_refund"]
+                and required_approval_tier == "STANDARD"
+            ):
+                required_approval_tier = "MAKER_CHECKER"
         elif final_decision_state == DecisionState.REFER_COMPLIANCE:
             required_approval_tier = "COMPLIANCE_CLEARANCE"
             human_approval_required = True
+        elif human_approval_required and final_decision_state == DecisionState.APPROVE:
+            required_approval_tier = "MAKER_CHECKER"
         
         # Determine if guardrails passed
         blocking_violations = [v for v in violations if v.severity == "BLOCKING"]
@@ -267,12 +278,23 @@ class DeterministicGuardrailService:
             ))
         
         # REF-JUR-03: customer sanctions flag / legal freeze
-        if customer and customer.sanctions_flag:
+        # FAIL-SAFE: If customer profile missing, treat as potential sanctions risk
+        if customer:
+            if customer.sanctions_flag:
+                violations.append(GuardrailViolation(
+                    rule_id="REF-JUR-03",
+                    description="Customer has sanctions flag",
+                    severity="BLOCKING",
+                    override_allowed=True,  # Compliance can override
+                    target_state=DecisionState.REFER_COMPLIANCE
+                ))
+        else:
+            # Customer profile not found - conservative fail-safe approach
             violations.append(GuardrailViolation(
                 rule_id="REF-JUR-03",
-                description="Customer has sanctions flag",
+                description="Customer profile unavailable - sanctions status unknown",
                 severity="BLOCKING",
-                override_allowed=True,  # Compliance can override
+                override_allowed=True,  # Compliance can override after verification
                 target_state=DecisionState.REFER_COMPLIANCE
             ))
         
@@ -289,19 +311,9 @@ class DeterministicGuardrailService:
         
         # REF-PUR-03: EDUCATION
         if purpose_code == "EDUCATION":
-            if reason_code == ReasonCode.DISCRETIONARY:
-                violations.append(GuardrailViolation(
-                    rule_id="REF-PUR-03",
-                    description="Discretionary refund not permitted for EDUCATION purpose",
-                    severity="BLOCKING",
-                    override_allowed=False,
-                    target_state=DecisionState.REJECT
-                ))
-                target_state = DecisionState.REJECT
-            elif reason_code in {
+            if reason_code in {
                 ReasonCode.BANK_ERROR, ReasonCode.DUPLICATE_DEBIT,
-                ReasonCode.PROCESSING_ERROR, ReasonCode.UNAUTHORIZED,
-                ReasonCode.STATUTORY_REMEDY, ReasonCode.BENEFICIARY_RETURN
+                ReasonCode.UNAUTHORIZED, ReasonCode.BENEFICIARY_RETURN,
             }:
                 violations.append(GuardrailViolation(
                     rule_id="REF-PUR-03",
@@ -311,22 +323,21 @@ class DeterministicGuardrailService:
                     target_state=DecisionState.REFER_SCHEME
                 ))
                 target_state = DecisionState.REFER_SCHEME
-        
-        # REF-PUR-04: MEDICAL
-        elif purpose_code == "MEDICAL":
-            if reason_code == ReasonCode.DISCRETIONARY:
+            else:
                 violations.append(GuardrailViolation(
-                    rule_id="REF-PUR-04",
-                    description="Discretionary refund not permitted for MEDICAL purpose",
+                    rule_id="REF-PUR-03",
+                    description="Refund not permitted for this EDUCATION reason",
                     severity="BLOCKING",
                     override_allowed=False,
                     target_state=DecisionState.REJECT
                 ))
                 target_state = DecisionState.REJECT
-            elif reason_code in {
+
+        # REF-PUR-04: MEDICAL
+        elif purpose_code == "MEDICAL":
+            if reason_code in {
                 ReasonCode.BANK_ERROR, ReasonCode.DUPLICATE_DEBIT,
-                ReasonCode.PROCESSING_ERROR, ReasonCode.UNAUTHORIZED,
-                ReasonCode.STATUTORY_REMEDY, ReasonCode.BENEFICIARY_RETURN
+                ReasonCode.UNAUTHORIZED, ReasonCode.BENEFICIARY_RETURN,
             }:
                 violations.append(GuardrailViolation(
                     rule_id="REF-PUR-04",
@@ -336,10 +347,22 @@ class DeterministicGuardrailService:
                     target_state=DecisionState.REFER_SCHEME
                 ))
                 target_state = DecisionState.REFER_SCHEME
+            else:
+                violations.append(GuardrailViolation(
+                    rule_id="REF-PUR-04",
+                    description="Refund not permitted for this MEDICAL reason",
+                    severity="BLOCKING",
+                    override_allowed=False,
+                    target_state=DecisionState.REJECT
+                ))
+                target_state = DecisionState.REJECT
         
         # REF-PUR-05: FAMILY or TAX
         elif purpose_code in {"FAMILY", "TAX"}:
-            if reason_code == ReasonCode.DISCRETIONARY:
+            if reason_code not in {
+                ReasonCode.BANK_ERROR, ReasonCode.PROCESSING_ERROR,
+                ReasonCode.STATUTORY_REMEDY, ReasonCode.BENEFICIARY_RETURN,
+            }:
                 violations.append(GuardrailViolation(
                     rule_id="REF-PUR-05",
                     description=f"Discretionary refund not permitted for {purpose_code} purpose",
@@ -359,6 +382,15 @@ class DeterministicGuardrailService:
                 target_state=DecisionState.REFER_COMPLIANCE
             ))
             target_state = DecisionState.REFER_COMPLIANCE
+        elif purpose_code == "MISSING":
+            violations.append(GuardrailViolation(
+                rule_id="REF-PUR-06",
+                description="Missing payment purpose requires evidence",
+                severity="BLOCKING",
+                override_allowed=True,
+                target_state=DecisionState.PENDING_EVIDENCE
+            ))
+            target_state = DecisionState.PENDING_EVIDENCE
         
         return {
             "violations": violations,
@@ -406,12 +438,11 @@ class DeterministicGuardrailService:
         # get extended window override
         if reason_code in {
             ReasonCode.BANK_ERROR, ReasonCode.DUPLICATE_DEBIT,
-            ReasonCode.PROCESSING_ERROR, ReasonCode.UNAUTHORIZED,
-            ReasonCode.STATUTORY_REMEDY
+            ReasonCode.UNAUTHORIZED,
         }:
-            # Extended window for error/statutory cases
-            deadline = execution_local + timedelta(days=30)
-            target_state = None  # Let other gates decide
+            deadline = None
+            within_window = True
+            target_state = None
         else:
             # Calculate based on window rule
             if unit == "hours":

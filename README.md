@@ -1,5 +1,31 @@
 # intelligent-refund-processing-engine
 
+## Backend quick start
+
+For architecture, roles, workflow, data loading, and operational limitations, see [the backend implementation guide](docs/backend_implementation.md).
+
+The backend lives in `src/api`. Install its dependencies, set a local JWT secret and demo password, then start the app from the repository root:
+
+```powershell
+python -m pip install -r src/api/requirements.txt
+$env:JWT_SECRET = "replace-with-a-long-random-secret"
+$env:DEMO_PASSWORD = "choose-a-local-demo-password"
+python -m uvicorn --app-dir src/api main:app --reload
+```
+
+Startup initializes SQLite in WAL mode, creates the schema, and seeds the six demo roles plus a demo customer/payment. Use the `DEMO_PASSWORD` value for all seeded accounts. For local Excel imports, run `python -m scripts.load_data --workbook <path>` from `src/api`; sheets named `customers` and `payments` must use the exact column names in the database schema.
+
+To load the supplied synthetic dataset into the configured SQLite database, run from `src/api`:
+
+```powershell
+python -m scripts.load_data --sample-dir ..\..\sample
+```
+
+This imports payment and derived customer records and stores the companion decision examples in `synthetic_test_cases` (not as live refund cases). Missing purpose and beneficiary values remain explicitly missing; missing USD FX rates default to 1, while other missing rates are derived from the supplied USD equivalent. Because the source has no origin-country or KYC fields, origin is set to `US` and synthetic customer profiles use `PENDING` KYC. Conflicting customer segments use a deterministic majority; sanctions, fraud, and legal-freeze indicators are conservatively aggregated.
+
+The AI agent can use `tools.backend_tools.backend_tools` for customer/payment lookup, evidence checks, case creation, guardrail validation, and decision proposals. Refund execution and human approvals remain restricted to authorized staff; the agent has no payout tool.
+
+Run backend tests from the repository root with `python -m pytest -q`.
 
 
 ## Getting started

@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from services.auth_service import AuthService
 from schemas.auth import Token, LoginRequest
+from endpoints.deps import get_current_user
+from schemas.auth import AuthContext
 
 router = APIRouter()
 
@@ -76,7 +78,7 @@ async def login_with_json(
 
 @router.get("/auth/me")
 async def get_current_user_info(
-    current_user: Dict[str, Any] = Depends(AuthService.get_current_user)
+    current_user: AuthContext = Depends(get_current_user)
 ) -> Dict[str, Any]:
     """
     Get current user information.

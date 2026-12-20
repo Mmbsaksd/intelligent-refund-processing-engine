@@ -57,12 +57,16 @@ class PurposeCode(str, Enum):
     MEDICAL = "MEDICAL"
     TAX = "TAX"
     OTHER = "OTHER"
+    MISSING = "MISSING"
 
 class SettlementStatus(str, Enum):
     """Settlement status."""
     PENDING = "PENDING"
     SETTLED = "SETTLED"
     FAILED = "FAILED"
+    NOT_SETTLED = "NOT_SETTLED"
+    IN_PROGRESS = "IN_PROGRESS"
+    CANCELLED = "CANCELLED"
 
 class CustomerProfile(BaseModel):
     """Customer profile schema."""
@@ -86,8 +90,8 @@ class PaymentDetails(BaseModel):
     fx_reference_rate: str = Field(..., description="FX reference rate as Decimal string")
     origin_country: str = Field(..., description="Origin country")
     destination_country: str = Field(..., description="Destination country")
-    beneficiary_id: str = Field(..., description="Beneficiary identifier")
-    beneficiary_name: str = Field(..., description="Beneficiary name")
+    beneficiary_id: Optional[str] = Field(None, description="Beneficiary identifier")
+    beneficiary_name: Optional[str] = Field(None, description="Beneficiary name")
     execution_time: datetime = Field(..., description="Payment execution timestamp")
     settlement_status: SettlementStatus = Field(..., description="Settlement status")
     payment_status: str = Field(..., description="Payment status")
@@ -122,12 +126,19 @@ class PaymentDetails(BaseModel):
         return Decimal(self.fx_reference_rate) * self.amount_decimal
     
     def mask_for_ai_agent(self) -> "PaymentDetails":
-        """Return a masked version for AI agent access."""
+        """Return a masked version for AI agent access with comprehensive PII protection."""
         masked = self.model_copy()
+
         # Mask beneficiary information
         if masked.beneficiary_id:
             masked.beneficiary_id = f"XXXX-{masked.beneficiary_id[-4:]}" if len(masked.beneficiary_id) > 4 else "XXXX"
-        # Keep other fields as-is
+
+        # Mask beneficiary name (preserve first letter only)
+        if masked.beneficiary_name:
+            parts = masked.beneficiary_name.split()
+            if len(parts) > 0:
+                masked.beneficiary_name = f"{parts[0][0]}******" if len(parts[0]) > 1 else "X******"
+
         return masked
 
 class PaymentResponse(BaseModel):

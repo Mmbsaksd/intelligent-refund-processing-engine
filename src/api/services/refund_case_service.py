@@ -17,6 +17,7 @@ from schemas.approval import ApprovalTier
 from services.payment_service import PaymentService
 from services.guardrail_service import DeterministicGuardrailService
 from services.approval_service import ApprovalService
+from services.audit_service import AuditService
 
 class RefundCaseService:
     """Service for refund case operations."""
@@ -30,16 +31,12 @@ class RefundCaseService:
         """
         Idempotently create a new refund case or return duplicate.
         
-        Args:
-            request: Case creation request
-            auth_context: Authentication context
-            idempotency_key: Optional idempotency key
-            
-        Returns:
-            Tuple of (created case, status message)
+        Uses database-level unique constraint (idx_unique_open_case) to prevent
+        race conditions in duplicate detection.
         """
         conn = get_db_connection()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             
             # Check idempotency key if provided
@@ -50,59 +47,27 @@ class RefundCaseService:
                 
                 cursor.execute(
                     """
-                    SELECT response_status, response_body 
+                    SELECT endpoint, request_hash, response_status, response_body,
+                           julianday(expires_at) <= julianday('now') AS expired
                     FROM idempotency_keys 
-                    WHERE idempotency_key = ? AND endpoint = '/api/v1/refunds/cases' 
-                    AND request_hash = ?
+                    WHERE idempotency_key = ?
                     """,
-                    (idempotency_key, request_hash)
+                    (idempotency_key,)
                 )
                 cached = cursor.fetchone()
                 if cached:
-                    return None, f"IDEMPOTENT_RETURN: {cached['response_body']}"
-            
-            # Check for duplicate open case (Policy Section 8)
-            # Using unique index idx_unique_open_case for enforcement
-            try:
-                cursor.execute(
-                    """
-                    SELECT case_id FROM refund_cases 
-                    WHERE payment_id = ? AND reason_code = ? AND status = 'OPEN'
-                    """,
-                    (request.payment_id, request.reason_code.value)
-                )
-                duplicate = cursor.fetchone()
-                
-                if duplicate:
-                    message = f"DUPLICATE_LINKED: Case {duplicate['case_id']} already exists"
-                    # Save to idempotency table
-                    if idempotency_key:
+                    if cached["expired"]:
                         cursor.execute(
-                            """
-                            INSERT OR REPLACE INTO idempotency_keys 
-                            (idempotency_key, endpoint, request_hash, response_status, response_body)
-                            VALUES (?, ?, ?, ?, ?)
-                            """,
-                            (idempotency_key, '/api/v1/refunds/cases', request_hash, 409, message)
+                            "DELETE FROM idempotency_keys WHERE idempotency_key = ?",
+                            (idempotency_key,),
                         )
-                        conn.commit()
-                    return None, message
-                    
-            except sqlite3.IntegrityError as e:
-                if "idx_unique_open_case" in str(e):
-                    message = "DUPLICATE_LINKED: Unique constraint violation"
-                    if idempotency_key:
-                        cursor.execute(
-                            """
-                            INSERT OR REPLACE INTO idempotency_keys 
-                            (idempotency_key, endpoint, request_hash, response_status, response_body)
-                            VALUES (?, ?, ?, ?, ?)
-                            """,
-                            (idempotency_key, '/api/v1/refunds/cases', request_hash, 409, message)
-                        )
-                        conn.commit()
-                    return None, message
-                raise
+                    elif (
+                        cached["endpoint"] != "/api/v1/refunds/cases"
+                        or cached["request_hash"] != request_hash
+                    ):
+                        return None, "Idempotency-Key was already used with a different request"
+                    else:
+                        return None, f"IDEMPOTENT_RETURN: {cached['response_body']}"
             
             # Get payment details
             payment = PaymentService.get_payment_details(request.payment_id)
@@ -132,32 +97,63 @@ class RefundCaseService:
                 status=CaseStatus.OPEN,
             )
             
-            # Insert into database
             cursor.execute(
                 """
-                INSERT INTO refund_cases 
-                (case_id, payment_id, requester_id, channel, request_time,
-                 requested_amount_cents, reason_code, case_classification,
-                 evidence_refs, decision_state, status, version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                SELECT case_id FROM refund_cases
+                WHERE payment_id = ? AND reason_code = ? AND status = 'OPEN'
                 """,
-                (
-                    case.case_id,
-                    case.payment_id,
-                    case.requester_id,
-                    case.channel,
-                    case.request_time.isoformat(),
-                    case.requested_amount_cents,
-                    case.reason_code.value,
-                    case.case_classification.value if case.case_classification else None,
-                    json.dumps(case.evidence_refs) if case.evidence_refs else None,
-                    case.decision_state.value,
-                    case.status.value,
-                    case.version
-                )
+                (request.payment_id, request.reason_code.value)
             )
+            existing = cursor.fetchone()
+            if existing:
+                return None, f"DUPLICATE_LINKED: Case {existing['case_id']} already exists"
+
+            # Insert into database - relies on the unique index for concurrent requests.
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO refund_cases
+                    (case_id, payment_id, requester_id, channel, request_time,
+                     requested_amount_cents, reason_code, case_classification,
+                     evidence_refs, decision_state, status, version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        case.case_id,
+                        case.payment_id,
+                        case.requester_id,
+                        case.channel,
+                        case.request_time.isoformat(),
+                        case.requested_amount_cents,
+                        case.reason_code.value,
+                        case.case_classification.value if case.case_classification else None,
+                        json.dumps(case.evidence_refs) if case.evidence_refs else None,
+                        case.decision_state.value,
+                        case.status.value,
+                        case.version
+                    )
+                )
             
-            conn.commit()
+            except sqlite3.IntegrityError as e:
+                if "UNIQUE constraint failed: refund_cases.payment_id, refund_cases.reason_code" in str(e):
+                    cursor.execute(
+                        """
+                        SELECT case_id FROM refund_cases
+                        WHERE payment_id = ? AND reason_code = ? AND status = 'OPEN'
+                        """,
+                        (request.payment_id, request.reason_code.value)
+                    )
+                    existing = cursor.fetchone()
+
+                    if existing:
+                        message = f"DUPLICATE_LINKED: Case {existing['case_id']} already exists"
+                        return None, message
+                    else:
+                        # Should not happen, but handle gracefully
+                        return None, "Database constraint violation"
+                else:
+                    # Other integrity error (foreign key, etc.)
+                    raise
             
             # Log audit event
             RefundCaseService._log_audit_event(
@@ -176,19 +172,16 @@ class RefundCaseService:
             
             # Save to idempotency table if key provided
             if idempotency_key:
-                response_body = json.dumps({
-                    "case_id": case.case_id,
-                    "status": "CREATED"
-                })
+                response_body = case.model_dump_json()
                 cursor.execute(
                     """
-                    INSERT OR REPLACE INTO idempotency_keys 
+                    INSERT INTO idempotency_keys
                     (idempotency_key, endpoint, request_hash, response_status, response_body)
                     VALUES (?, ?, ?, ?, ?)
                     """,
                     (idempotency_key, '/api/v1/refunds/cases', request_hash, 201, response_body)
                 )
-                conn.commit()
+            conn.commit()
             
             return case, "CREATED"
             
@@ -365,6 +358,7 @@ class RefundCaseService:
         """
         conn = get_db_connection()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             
             # Get case and payment details
@@ -409,13 +403,16 @@ class RefundCaseService:
                 policy_version=row["policy_version"],
             )
             
-            # Run guardrails (unless in ontology_only mode)
+            # Run the deterministic policy using the proposed state, never the case's initial state.
             guardrail_result = None
             if mode != "ontology_only":
+                proposed_state = DecisionState(
+                    decision_payload.get("decision_state", case.decision_state.value)
+                )
                 guardrail_result = DeterministicGuardrailService.run_guardrails(
                     case_id=case_id,
                     payment_details=payment_details,
-                    proposed_decision_state=case.decision_state,
+                    proposed_decision_state=proposed_state,
                     proposed_amount_cents=case.requested_amount_cents,
                     reason_code=case.reason_code,
                     request_time=case.request_time
@@ -430,25 +427,57 @@ class RefundCaseService:
                 human_approval_required = decision_payload.get("human_approval_required", False)
                 permitted_amount_cents = case.requested_amount_cents
             
+            eligibility = (
+                "true" if final_decision_state == DecisionState.APPROVE
+                else "false" if final_decision_state in {DecisionState.REJECT, DecisionState.CANCELLED}
+                else "conditional"
+            )
+            rule_ids = list(dict.fromkeys(
+                list(decision_payload.get("rule_ids", []))
+                + ([violation.rule_id for violation in guardrail_result.violations] if guardrail_result else [])
+            ))
+            required_tier = guardrail_result.required_approval_tier if guardrail_result else None
+            if final_decision_state == DecisionState.REFER_COMPLIANCE:
+                next_action = "Compliance review required"
+            elif final_decision_state == DecisionState.REFER_SCHEME:
+                next_action = "Specialist review required"
+            elif final_decision_state == DecisionState.PENDING_COUNTERPARTY:
+                next_action = "Obtain counterparty return confirmation"
+            elif final_decision_state == DecisionState.REJECT:
+                next_action = "Notify customer that the request is not eligible"
+            elif required_tier and required_tier != "STANDARD":
+                next_action = f"Awaiting {required_tier} approval"
+            else:
+                next_action = decision_payload.get("next_action")
+
             # Update case
             cursor.execute(
                 """
                 UPDATE refund_cases 
-                SET decision_state = ?, eligibility = ?, matched_rule_ids = ?,
+                SET decision_state = ?, eligibility = ?, matched_rule_ids = ?, evidence_refs = ?,
                     explanation = ?, next_action = ?, human_approval_required = ?,
-                    permitted_amount_cents = ?, updated_at = ?, version = version + 1
-                WHERE case_id = ? AND status = 'OPEN'
+                    permitted_amount_cents = ?, calculated_deadline = ?, updated_at = ?,
+                    version = version + 1
+                WHERE case_id = ? AND status = 'OPEN' AND version = ?
                 """,
                 (
                     final_decision_state.value,
-                    decision_payload.get("eligibility"),
-                    json.dumps(decision_payload.get("rule_ids", [])),
+                    eligibility,
+                    json.dumps(rule_ids),
+                    json.dumps(evidence_refs) if evidence_refs is not None
+                    else (json.dumps(case.evidence_refs) if case.evidence_refs else None),
                     decision_payload.get("explanation"),
-                    decision_payload.get("next_action"),
+                    next_action,
                     1 if human_approval_required else 0,
                     permitted_amount_cents,
+                    (
+                        guardrail_result.calculated_deadline.isoformat()
+                        if guardrail_result and guardrail_result.calculated_deadline
+                        else None
+                    ),
                     datetime.now(timezone.utc).isoformat(),
-                    case_id
+                    case_id,
+                    case.version,
                 )
             )
             
@@ -469,9 +498,18 @@ class RefundCaseService:
                         case_id=case_id,
                         required_tier=approval_tier,
                         maker_id=auth_context.user_id,
-                        guardrail_result=guardrail_result.model_dump() if guardrail_result else None
+                        guardrail_result=guardrail_result.model_dump() if guardrail_result else None,
+                        connection=conn,
                     )
                     approval_created = approval is not None
+                    if approval_created:
+                        AuditService.append_event(
+                            conn,
+                            case_id,
+                            auth_context.user_id,
+                            "APPROVAL_REQUESTED",
+                            {"required_tier": approval_tier.value},
+                        )
             
             # Log audit event
             RefundCaseService._log_audit_event(

@@ -4,7 +4,7 @@ Refund case and decision schemas for the refund processing system.
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Literal
 from pydantic import BaseModel, Field, computed_field
 
 class CaseStatus(str, Enum):
@@ -54,7 +54,7 @@ class RefundCase(BaseModel):
     requester_id: str = Field(..., description="User ID of requester")
     channel: str = Field(..., description="Request channel")
     request_time: datetime = Field(..., description="Request timestamp")
-    requested_amount_cents: int = Field(..., description="Requested amount in cents")
+    requested_amount_cents: int = Field(..., gt=0, description="Requested amount in cents")
     reason_code: ReasonCode = Field(..., description="Refund reason code")
     case_classification: Optional[CaseClassification] = Field(None, description="Case classification")
     evidence_refs: Optional[List[str]] = Field(None, description="Evidence file references")
@@ -131,8 +131,8 @@ class CaseCreateRequest(BaseModel):
     """Request to create a new refund case."""
     payment_id: str = Field(..., description="Payment ID")
     requester_id: str = Field(..., description="User ID of requester")
-    channel: str = Field(..., description="Request channel")
-    requested_amount_cents: int = Field(..., description="Requested amount in cents")
+    channel: Literal["WEB", "MOB", "API", "BR", "CONTACT_CENTER"] = Field(..., description="Request channel")
+    requested_amount_cents: int = Field(..., gt=0, description="Requested amount in cents")
     reason_code: ReasonCode = Field(..., description="Refund reason code")
     evidence_refs: Optional[List[str]] = Field(None, description="Evidence file references")
     idempotency_key: Optional[str] = Field(None, description="Idempotency key")
@@ -140,7 +140,7 @@ class CaseCreateRequest(BaseModel):
 class ValidateRequest(BaseModel):
     """Request to validate a proposed decision."""
     proposed_decision_state: DecisionState = Field(..., description="Proposed decision state")
-    proposed_amount_cents: int = Field(..., description="Proposed amount in cents")
+    proposed_amount_cents: int = Field(..., gt=0, description="Proposed amount in cents")
     reason_code: ReasonCode = Field(..., description="Refund reason code")
     rule_ids: Optional[List[str]] = Field(None, description="Policy rule IDs")
 

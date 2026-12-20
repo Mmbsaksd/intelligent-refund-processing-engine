@@ -40,17 +40,19 @@ CREATE TABLE IF NOT EXISTS payments (
     type_code TEXT NOT NULL CHECK (type_code IN ('P01', 'P02', 'P03', 'P04', 'P05', 'P06', 'P07')),
     purpose_code TEXT NOT NULL CHECK (purpose_code IN (
         'GOODS', 'SERVICES', 'FAMILY', 'SUPPLIER', 'EDUCATION', 
-        'MEDICAL', 'TAX', 'OTHER'
+        'MEDICAL', 'TAX', 'OTHER', 'MISSING'
     )),
     amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
     currency TEXT NOT NULL,
     fx_reference_rate TEXT NOT NULL,  -- Decimal string e.g., '0.85'
     origin_country TEXT NOT NULL,
     destination_country TEXT NOT NULL,
-    beneficiary_id TEXT NOT NULL,
-    beneficiary_name TEXT NOT NULL,
+    beneficiary_id TEXT,
+    beneficiary_name TEXT,
     execution_time TEXT NOT NULL,  -- ISO-8601
-    settlement_status TEXT NOT NULL CHECK (settlement_status IN ('PENDING', 'SETTLED', 'FAILED')),
+    settlement_status TEXT NOT NULL CHECK (settlement_status IN (
+        'PENDING', 'SETTLED', 'FAILED', 'NOT_SETTLED', 'IN_PROGRESS', 'CANCELLED'
+    )),
     payment_status TEXT NOT NULL,
     original_fees_cents INTEGER DEFAULT 0,
     cumulative_refunded_cents INTEGER DEFAULT 0,
@@ -148,6 +150,25 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     expires_at TIMESTAMP DEFAULT (datetime('now', '+1 day'))
 );
 
+-- Synthetic decision examples are reference fixtures, not live refund cases.
+CREATE TABLE IF NOT EXISTS synthetic_test_cases (
+    scenario_id TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL,
+    expected_decision TEXT NOT NULL,
+    generated_request_timestamp TEXT,
+    generated_refund_reason TEXT,
+    generated_requested_amount_cents INTEGER,
+    generated_requested_currency TEXT,
+    expected_action TEXT,
+    policy_rule_references TEXT,
+    decision_rationale TEXT,
+    source_file TEXT NOT NULL,
+    source_row_json TEXT NOT NULL,
+    FOREIGN KEY (payment_id) REFERENCES payments(payment_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_synthetic_test_cases_payment_id
+ON synthetic_test_cases(payment_id);
+
 -- Indexes for performance
 CREATE INDEX IF NOT EXISTS idx_payments_customer_id ON payments(customer_id);
 CREATE INDEX IF NOT EXISTS idx_payments_payment_id ON payments(payment_id);
@@ -163,6 +184,18 @@ CREATE INDEX IF NOT EXISTS idx_approval_requests_status ON approval_requests(sta
 CREATE INDEX IF NOT EXISTS idx_audit_events_case_id ON audit_events(case_id);
 CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp ON audit_events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_audit_events_event_id ON audit_events(event_id);
+
+CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+BEFORE UPDATE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+BEFORE DELETE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
 
 -- Trigger to update updated_at timestamp on refund_cases (preserve ISO-8601)
 CREATE TRIGGER IF NOT EXISTS update_refund_cases_timestamp 

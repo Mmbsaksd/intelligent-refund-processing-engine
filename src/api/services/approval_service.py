@@ -1,7 +1,6 @@
 """
 Approval service for Maker-Checker, Manager, and Compliance approval workflows.
 """
-import json
 import secrets
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple, Any
@@ -12,6 +11,7 @@ from schemas.approval import (
 )
 from schemas.auth import AuthContext, UserRole
 from services.auth_service import AuthService
+from services.audit_service import AuditService
 
 class ApprovalService:
     """Service for approval workflow operations."""
@@ -21,7 +21,8 @@ class ApprovalService:
         case_id: str,
         required_tier: ApprovalTier,
         maker_id: str,
-        guardrail_result: Optional[Dict[str, Any]] = None
+        guardrail_result: Optional[Dict[str, Any]] = None,
+        connection=None,
     ) -> Optional[ApprovalRequest]:
         """
         Create approval request for a case.
@@ -35,9 +36,19 @@ class ApprovalService:
         Returns:
             Approval request if created, None otherwise
         """
-        conn = get_db_connection()
+        conn = connection or get_db_connection()
         try:
             cursor = conn.cursor()
+
+            existing = cursor.execute(
+                """
+                SELECT 1 FROM approval_requests
+                WHERE case_id = ? AND required_tier = ?
+                """,
+                (case_id, required_tier.value),
+            ).fetchone()
+            if existing:
+                return None
             
             # Generate approval ID
             approval_id = f"APPR-{secrets.token_hex(8).upper()}"
@@ -72,11 +83,13 @@ class ApprovalService:
                 )
             )
             
-            conn.commit()
+            if connection is None:
+                conn.commit()
             return approval
             
         finally:
-            conn.close()
+            if connection is None:
+                conn.close()
     
     @staticmethod
     def get_pending_approvals(
@@ -101,14 +114,11 @@ class ApprovalService:
             
             # Build query based on user role
             if auth_context.role == UserRole.OPS_CHECKER:
-                # Checker sees MAKER_CHECKER tier approvals
-                tier_condition = "required_tier = 'MAKER_CHECKER'"
+                tier_condition = "((ar.required_tier = 'MAKER_CHECKER' AND ar.status = 'PENDING') OR (ar.required_tier = 'OPS_MANAGER' AND ar.status = 'PENDING'))"
             elif auth_context.role == UserRole.OPS_MANAGER:
-                # Manager sees OPS_MANAGER tier approvals
-                tier_condition = "required_tier = 'OPS_MANAGER'"
+                tier_condition = "ar.required_tier = 'OPS_MANAGER' AND ar.status = 'CHECKER_APPROVED'"
             elif auth_context.role == UserRole.COMPLIANCE_OFFICER:
-                # Compliance officer sees COMPLIANCE_CLEARANCE tier
-                tier_condition = "required_tier = 'COMPLIANCE_CLEARANCE'"
+                tier_condition = "ar.required_tier = 'COMPLIANCE_CLEARANCE' AND ar.status = 'PENDING'"
             else:
                 return [], 0
             
@@ -117,7 +127,7 @@ class ApprovalService:
                 f"""
                 SELECT COUNT(*) as count FROM approval_requests ar
                 JOIN refund_cases rc ON ar.case_id = rc.case_id
-                WHERE ar.status = 'PENDING' AND {tier_condition}
+                WHERE {tier_condition}
                 """,
             )
             total = cursor.fetchone()["count"]
@@ -139,7 +149,7 @@ class ApprovalService:
                 JOIN payments p ON rc.payment_id = p.payment_id
                 JOIN customers c ON p.customer_id = c.customer_id
                 JOIN users u ON ar.maker_id = u.user_id
-                WHERE ar.status = 'PENDING' AND {tier_condition}
+                WHERE {tier_condition}
                 ORDER BY ar.created_at DESC
                 LIMIT ? OFFSET ?
                 """,
@@ -218,63 +228,96 @@ class ApprovalService:
         """
         conn = get_db_connection()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
-            
-            # Get approval request
-            approval = ApprovalService.get_approval_by_id(approval_id)
-            if not approval:
+            row = cursor.execute(
+                "SELECT * FROM approval_requests WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+            if not row:
                 return False, "Approval not found"
+            approval = ApprovalService._row_to_approval(row)
+            tier = ApprovalTier(approval.required_tier)
+            current_status = ApprovalStatus(approval.status)
             
-            # Check segregation of duties
             if not AuthService.check_segregation_of_duties(
-                approval.maker_id,
-                auth_context.user_id,
-                approval.required_tier.value
+                approval.maker_id, auth_context.user_id, tier.value
             ):
                 return False, "Segregation of duties violation: cannot approve own case"
             
-            # Determine new status based on tier and decision
-            new_status = ApprovalService._determine_new_status(
-                approval.required_tier,
-                decision,
-                approval.status
-            )
+            if tier == ApprovalTier.MAKER_CHECKER:
+                allowed = auth_context.role == UserRole.OPS_CHECKER and current_status == ApprovalStatus.PENDING
+                checker_id = auth_context.user_id
+                manager_id = None
+                compliance_id = None
+                new_status = ApprovalStatus.REJECTED if decision == ApprovalDecision.REJECT else ApprovalStatus.APPROVED
+            elif tier == ApprovalTier.OPS_MANAGER and current_status == ApprovalStatus.PENDING:
+                allowed = auth_context.role == UserRole.OPS_CHECKER
+                checker_id = auth_context.user_id
+                manager_id = None
+                compliance_id = None
+                new_status = ApprovalStatus.REJECTED if decision == ApprovalDecision.REJECT else ApprovalStatus.CHECKER_APPROVED
+            elif tier == ApprovalTier.OPS_MANAGER and current_status == ApprovalStatus.CHECKER_APPROVED:
+                allowed = (
+                    auth_context.role == UserRole.OPS_MANAGER
+                    and auth_context.user_id != approval.checker_id
+                )
+                checker_id = approval.checker_id
+                manager_id = auth_context.user_id
+                compliance_id = None
+                new_status = ApprovalStatus.REJECTED if decision == ApprovalDecision.REJECT else ApprovalStatus.APPROVED
+            elif tier == ApprovalTier.COMPLIANCE_CLEARANCE:
+                allowed = auth_context.role == UserRole.COMPLIANCE_OFFICER and current_status == ApprovalStatus.PENDING
+                checker_id = None
+                manager_id = None
+                compliance_id = auth_context.user_id
+                new_status = ApprovalStatus.REJECTED if decision == ApprovalDecision.REJECT else ApprovalStatus.APPROVED
+            else:
+                allowed = False
+                checker_id = manager_id = compliance_id = None
+                new_status = current_status
+            if not allowed:
+                return False, "User role or approval stage is not authorized"
             
-            # Update approval request
             cursor.execute(
                 """
                 UPDATE approval_requests 
                 SET status = ?, checker_id = ?, manager_id = ?, 
                     compliance_officer_id = ?, comments = ?, updated_at = ?
-                WHERE approval_id = ? AND status = 'PENDING'
+                WHERE approval_id = ? AND status = ?
                 """,
                 (
                     new_status.value,
-                    auth_context.user_id if approval.required_tier == ApprovalTier.MAKER_CHECKER else None,
-                    auth_context.user_id if approval.required_tier == ApprovalTier.OPS_MANAGER else None,
-                    auth_context.user_id if approval.required_tier == ApprovalTier.COMPLIANCE_CLEARANCE else None,
+                    checker_id,
+                    manager_id,
+                    compliance_id,
                     comments,
                     datetime.now(timezone.utc).isoformat(),
-                    approval_id
+                    approval_id,
+                    current_status.value,
                 )
             )
             
             if cursor.rowcount == 0:
                 return False, "Approval is not pending or already decided"
             
-            conn.commit()
-            
-            # Log audit event
-            ApprovalService._log_approval_decision(
-                case_id=approval.case_id,
-                actor=auth_context.user_id,
-                decision=decision.value,
-                comments=comments,
-                approval_tier=approval.required_tier.value
+            AuditService.append_event(
+                conn,
+                approval.case_id,
+                auth_context.user_id,
+                "APPROVAL_DECIDED",
+                {
+                    "decision": decision.value,
+                    "comments": comments,
+                    "approval_tier": tier.value,
+                    "status": new_status.value,
+                },
             )
-            
+            conn.commit()
             return True, "Decision recorded successfully"
-            
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
     
@@ -332,7 +375,10 @@ class ApprovalService:
             # Check pending approvals
             pending = [
                 row for row in approvals
-                if row["status"] == ApprovalStatus.PENDING.value
+                if row["status"] in {
+                    ApprovalStatus.PENDING.value,
+                    ApprovalStatus.CHECKER_APPROVED.value,
+                }
             ]
             
             # Check if all required approvals are satisfied
@@ -364,11 +410,8 @@ class ApprovalService:
         if decision == ApprovalDecision.REJECT:
             return ApprovalStatus.REJECTED
         
-        if required_tier == ApprovalTier.MAKER_CHECKER:
-            if current_status == ApprovalStatus.PENDING:
-                return ApprovalStatus.CHECKER_APPROVED
-            elif current_status == ApprovalStatus.CHECKER_APPROVED:
-                return ApprovalStatus.APPROVED
+        if required_tier == ApprovalTier.OPS_MANAGER and current_status == ApprovalStatus.PENDING:
+            return ApprovalStatus.CHECKER_APPROVED
         
         return ApprovalStatus.APPROVED
     
@@ -388,70 +431,3 @@ class ApprovalService:
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
-    
-    @staticmethod
-    def _log_approval_decision(
-        case_id: str,
-        actor: str,
-        decision: str,
-        comments: Optional[str],
-        approval_tier: str
-    ):
-        """Log approval decision audit event."""
-        conn = get_db_connection()
-        try:
-            cursor = conn.cursor()
-            
-            # Get previous hash
-            cursor.execute(
-                """
-                SELECT event_hash FROM audit_events 
-                WHERE case_id = ? 
-                ORDER BY timestamp DESC LIMIT 1
-                """,
-                (case_id,)
-            )
-            prev_row = cursor.fetchone()
-            prev_hash = prev_row["event_hash"] if prev_row else None
-            
-            # Create event data
-            event_data = {
-                "case_id": case_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "actor": actor,
-                "event_type": "APPROVAL_DECIDED",
-                "payload": {
-                    "decision": decision,
-                    "comments": comments,
-                    "approval_tier": approval_tier,
-                },
-                "prev_hash": prev_hash,
-            }
-            
-            # Calculate event hash
-            import hashlib
-            event_json = json.dumps(event_data, sort_keys=True, default=str)
-            event_hash = hashlib.sha256(event_json.encode()).hexdigest()
-            
-            # Insert audit event
-            cursor.execute(
-                """
-                INSERT INTO audit_events 
-                (case_id, timestamp, actor, event_type, payload_json, prev_hash, event_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    case_id,
-                    event_data["timestamp"],
-                    actor,
-                    "APPROVAL_DECIDED",
-                    json.dumps(event_data["payload"]),
-                    prev_hash,
-                    event_hash,
-                )
-            )
-            
-            conn.commit()
-            
-        finally:
-            conn.close()
