@@ -5,7 +5,7 @@ from typing import Any
 
 from openai import OpenAIError
 
-from config.settings import settings
+from src.graph_settings import settings
 
 logger = logging.getLogger(__name__)
 

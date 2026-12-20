@@ -502,6 +502,7 @@ def test_agent_tool_exports_are_proposal_only():
         "get_payment_details",
         "check_existing_refund_cases",
         "verify_evidence_document",
+        "search_refund_policy",
         "open_or_link_refund_case",
         "run_deterministic_guardrails",
         "save_proposed_decision",

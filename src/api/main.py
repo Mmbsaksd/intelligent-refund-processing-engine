@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend_config import settings
-from endpoints import auth, payments, evidence, refunds, approvals
+from endpoints import auth, payments, evidence, refunds, approvals, policy_knowledge
 from db.connection import get_db_connection
 from scripts.load_data import seed_demo_data
 
@@ -64,6 +64,7 @@ app.include_router(payments.router, prefix="/api/v1", tags=["payments"])
 app.include_router(evidence.router, prefix="/api/v1", tags=["evidence"])
 app.include_router(refunds.router, prefix="/api/v1", tags=["refunds"])
 app.include_router(approvals.router, prefix="/api/v1", tags=["approvals"])
+app.include_router(policy_knowledge.router, prefix="/api/v1")
 
 
 @app.get("/health", tags=["health"])

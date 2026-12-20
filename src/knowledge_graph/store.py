@@ -3,7 +3,7 @@ import json
 
 from neo4j import GraphDatabase, Driver
 from neo4j.exceptions import ServiceUnavailable
-from config.settings import settings
+from src.graph_settings import settings
 from .ontology_mapper import OntologyMapping
 from .schema import ChunkKnowledge
 

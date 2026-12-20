@@ -1,6 +1,9 @@
-from config.settings import settings
+from functools import lru_cache
+
+from src.graph_settings import settings
 
 
+@lru_cache(maxsize=1)
 def get_embeddings():
     try:
         from langchain_huggingface import HuggingFaceEmbeddings

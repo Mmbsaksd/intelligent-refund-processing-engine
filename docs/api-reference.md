@@ -19,7 +19,7 @@ In Swagger UI, click **Authorize**, enter a username and password, and all subse
 | `ops_checker` | `checker123` | `OPS_CHECKER` | Approve/reject MAKER_CHECKER tier; execute approved refunds |
 | `ops_manager` | `manager123` | `OPS_MANAGER` | Second-level approval for amounts > $200k; execute refunds |
 | `compliance_officer` | `compliance123` | `COMPLIANCE_OFFICER` | Clear or reject COMPLIANCE_CLEARANCE holds |
-| `ai_agent_service` | `agent123` | `AI_AGENT_SERVICE` | Read data, run guardrails, propose decisions — **cannot approve or execute** |
+| `ai_agent_service` | `agent123` | `AI_AGENT_SERVICE` | Read data, retrieve policy, run guardrails, propose decisions — **cannot ingest, approve, or execute** |
 
 ---
 
@@ -87,9 +87,45 @@ Roles: all authenticated. Accepts optional filters: `start_date`, `end_date`, `c
 #### `POST /api/v1/evidence/verify`
 Roles: all authenticated.
 
-Accepts `payment_id` and an uploaded PNG or PDF file. Verifies that the document's extracted transaction ID, invoice ID, amount, and `PAID` status match the payment record in the database.
+Accepts `payment_id` and an uploaded PNG/PDF or stored evidence filename. PDF
+verification checks for the payment ID, amount, and paid/settled status in
+extractable text; it does not validate invoice authenticity or all invoice
+fields. PNG files are stored but returned as unverified until OCR is configured.
+This is a consistency check, not proof that the document is genuine.
 
-Returns `{verified: true/false, details: {...}}`.
+---
+
+### Policy Knowledge
+
+#### `POST /api/v1/agent/policy/query`
+Roles: `AI_AGENT_SERVICE`, `OPS_MAKER`, `OPS_CHECKER`, `OPS_MANAGER`, `COMPLIANCE_OFFICER`.
+
+Runs hybrid vector/full-text retrieval and returns an LLM-generated advisory answer
+with source chunks. This answer is not an authorization; refund decisions must
+still pass the deterministic guardrails.
+
+Request body:
+```json
+{
+  "query": "What is the refund window for a P04 merchant payment?",
+  "top_k": 5
+}
+```
+
+`query` must contain non-whitespace text and be at most 4,000 characters.
+`top_k` defaults to 5 and is limited to 1–50.
+
+#### `POST /api/v1/policies/ingest`
+Roles: `OPS_MANAGER`, `COMPLIANCE_OFFICER`. **`AI_AGENT_SERVICE` receives `403 Forbidden`.**
+
+Accepts one PDF, DOCX, XLSX, or XLSM upload up to 25 MB. The document is parsed,
+chunked, embedded, and indexed in Neo4j before the request returns. The server
+stores it under a generated filename in `data/policies`; it does not accept
+filesystem paths from the caller. Requires Neo4j credentials, an OpenAI or Gemini key, and the
+embedding dependencies.
+
+Returns the original filename, source-record count, and indexed-chunk count.
+Indexing is synchronous, so large documents may take time to complete.
 
 ---
 
@@ -147,9 +183,12 @@ Response:
 ```
 
 #### `POST /api/v1/refunds/{case_id}/propose-decision`
-Roles: all authenticated. `AI_AGENT_SERVICE` **can** call this.
+Roles: `AI_AGENT_SERVICE`, `OPS_MAKER`.
 
 Persists a `DecisionPayload` to the case and appends an audit event. If the guardrail engine assigned a non-`STANDARD` approval tier, this endpoint automatically creates an `approval_requests` row. Does not execute any payout.
+
+An `APPROVE` decision is an eligibility outcome, not a posted refund. Required
+staff approvals and the separate staff-only execution endpoint still apply.
 
 #### `POST /api/v1/refunds/{case_id}/execute`
 Roles: `OPS_MAKER`, `OPS_CHECKER`, `OPS_MANAGER`. Requires `Idempotency-Key` header. **`AI_AGENT_SERVICE` receives `403 Forbidden`.**

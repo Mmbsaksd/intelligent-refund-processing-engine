@@ -3,7 +3,7 @@ import logging
 from langchain_core.rate_limiters import InMemoryRateLimiter
 from openai import OpenAIError
 
-from config.settings import settings
+from src.graph_settings import settings
 from .schema import ChunkKnowledge
 
 logger = logging.getLogger(__name__)

@@ -12,6 +12,7 @@ For the detailed policy and endpoint requirements, see [enterprise_backend_archi
 - `src/api/schemas/` defines the typed request, response, and domain models.
 - `src/api/tools/backend_tools.py` exports the agent-facing LangChain tools.
 - `src/api/db/schema.sql` defines the SQLite schema, indexes, foreign keys, and audit-event immutability triggers.
+- `src/api/endpoints/policy_knowledge.py` exposes cited policy retrieval to the AI service and staff, and staff-authorized policy ingestion.
 
 SQLite is configured for WAL mode, a five-second busy timeout, and foreign-key enforcement. The application initializes the schema and seeds demo users when it starts.
 
@@ -37,7 +38,7 @@ Users are stored in the `users` table. Startup seeds six demo accounts:
 | `ops_checker` | `OPS_CHECKER` | Review Maker-Checker approvals and participate in manager-tier approvals |
 | `ops_manager` | `OPS_MANAGER` | Complete the second approval for manager-tier cases |
 | `compliance_officer` | `COMPLIANCE_OFFICER` | Review compliance-clearance requests |
-| `ai_agent_service` | `AI_AGENT_SERVICE` | Look up data, check evidence, open cases, run guardrails, and propose decisions |
+| `ai_agent_service` | `AI_AGENT_SERVICE` | Look up data, check evidence, retrieve cited policy, open cases, run guardrails, and propose decisions |
 
 Seeded passwords are set with `DEMO_PASSWORD` (default: `demo-password`) and stored as salted PBKDF2 hashes. Set a strong `JWT_SECRET` and a private demo password through environment variables for local use; replace both with managed secrets in a deployed environment.
 
@@ -50,8 +51,12 @@ The API is available under `/api/v1` and can be explored at `/docs`.
 - **Evidence:** `POST /evidence/verify`
 - **Refund cases:** list by payment, create, validate, propose a decision, execute through the simulator, retrieve audit history, and update case status
 - **Approvals:** list role-scoped pending approvals, decide an approval, and check a case's approval status
+- **Agent policy query:** `POST /api/v1/agent/policy/query` returns an advisory answer and source chunks. The AI role and designated operations/compliance roles may call it.
+- **Policy ingestion:** `POST /api/v1/policies/ingest` accepts one PDF, DOCX, XLSX, or XLSM document (up to 25 MB). Only `OPS_MANAGER` and `COMPLIANCE_OFFICER` may ingest; policy changes remain human-controlled.
 
-The AI agent is intentionally denied access to approval decisions and refund execution. Customer access is limited to the customer's linked account. Agent payment responses mask beneficiary details. The audit trail uses SHA-256 hash chaining and database triggers to prevent updates or deletes.
+The AI agent is intentionally denied access to approval decisions, policy ingestion, and refund execution. Policy retrieval is advisory; the deterministic refund guardrails remain authoritative for case decisions. Customer access is limited to the customer's linked account. Agent payment responses mask beneficiary details. The audit trail uses SHA-256 hash chaining and database triggers to prevent updates or deletes.
+
+The policy query and ingestion endpoints require Neo4j, an OpenAI or Gemini key, and the embedding dependencies. They load these services on demand and return HTTP 503 when configuration or the external knowledge service is unavailable.
 
 ## Evidence and execution boundaries
 
@@ -76,6 +81,7 @@ The importer upserts records so reruns are repeatable. Source omissions are hand
 From the repository root:
 
 ```powershell
+python -m pip install -e ".[embeddings,gemini]"
 python -m pip install -r src/api/requirements.txt
 $env:JWT_SECRET = "replace-with-a-long-random-secret"
 $env:DEMO_PASSWORD = "choose-a-local-demo-password"

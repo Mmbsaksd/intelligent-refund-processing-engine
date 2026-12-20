@@ -1,5 +1,5 @@
 from pathlib import Path
-from config.settings import settings
+from src.graph_settings import settings
 from .loaders import SourceRecord, load_file, load_directory
 from .chunkers import chunk_records
 from ..knowledge_graph.store import Neo4jKnowledgeStore

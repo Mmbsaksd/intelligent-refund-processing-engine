@@ -16,6 +16,7 @@ from schemas.refund import (
 from services.evidence_service import EvidenceService
 from services.guardrail_service import DeterministicGuardrailService
 from services.payment_service import PaymentService
+from services.policy_knowledge_service import PolicyKnowledgeService
 from services.refund_case_service import RefundCaseService
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,11 @@ class GuardrailArgs(BaseModel):
 class SaveDecisionArgs(BaseModel):
     case_id: str
     decision_payload: dict
+
+
+class PolicyQueryArgs(BaseModel):
+    query: str = Field(min_length=1, max_length=4000)
+    top_k: int = Field(default=5, ge=1, le=50)
 
 
 def _failure(exc: Exception) -> dict:
@@ -215,11 +221,22 @@ def save_proposed_decision(case_id: str, decision_payload: dict) -> dict:
         return _failure(exc)
 
 
+@tool(args_schema=PolicyQueryArgs)
+def search_refund_policy(query: str, top_k: int = 5) -> dict:
+    """Retrieve advisory refund-policy guidance with source citations."""
+    try:
+        result = PolicyKnowledgeService.query(query, top_k)
+        return {"ok": True, **result, "advisory": True}
+    except Exception as exc:
+        return _failure(exc)
+
+
 backend_tools = [
     get_customer_profile,
     get_payment_details,
     check_existing_refund_cases,
     verify_evidence_document,
+    search_refund_policy,
     open_or_link_refund_case,
     run_deterministic_guardrails,
     save_proposed_decision,
