@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
-from neo4j.exceptions import ServiceUnavailable
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile, status
+from neo4j.exceptions import Neo4jError, ServiceUnavailable
 from starlette.concurrency import run_in_threadpool
 
 from backend_config import settings as api_settings
@@ -34,6 +34,60 @@ def _max_policy_file_bytes() -> int:
 
 MAX_POLICY_FILE_BYTES = _max_policy_file_bytes()
 SUPPORTED_POLICY_SUFFIXES = {".pdf", ".docx", ".xlsx", ".xlsm"}
+SUPPORTED_QUERY_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+def _max_query_image_bytes() -> int:
+    return int(getattr(api_settings, "MAX_EVIDENCE_UPLOAD_MB", 10)) * 1024 * 1024
+
+
+def _validate_image_signature(suffix: str, content: bytes) -> bool:
+    if suffix == ".png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if suffix in {".jpg", ".jpeg"}:
+        return content.startswith(b"\xff\xd8\xff")
+    if suffix == ".webp":
+        return len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+    return False
+
+
+async def _validate_and_read_query_image(image: UploadFile) -> tuple[bytes, str]:
+    filename = (image.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    suffix = Path(filename).suffix.lower()
+    content_type = (image.content_type or "").split(";", 1)[0].strip().lower()
+    if suffix not in SUPPORTED_QUERY_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Unsupported image type. Allowed: PNG, JPG, JPEG, WEBP.",
+        )
+    if content_type and content_type not in {"image/png", "image/jpeg", "image/jpg", "image/webp"}:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Unsupported image content type. Allowed: PNG, JPG, JPEG, WEBP.",
+        )
+    content = await image.read()
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Uploaded image is empty.",
+        )
+    max_bytes = _max_query_image_bytes()
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Image file exceeds {max_bytes // (1024 * 1024)} MB limit.",
+        )
+    if not _validate_image_signature(suffix, content):
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Image file content does not match its declared type.",
+        )
+    return content, SUPPORTED_QUERY_IMAGE_TYPES[suffix]
 POLICY_DOCUMENT_DIR = Path(__file__).resolve().parents[3] / "data" / "policies"
 POLICY_QUERY_ROLES = [
     UserRole.AI_AGENT_SERVICE,
@@ -125,6 +179,22 @@ def _update_ingestion_job(
         conn.close()
 
 
+_SECRET_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_\-]{10,}"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9\-._~+/=]+"),
+    re.compile(r"(?i)(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*\S+"),
+    re.compile(r"://[^:@/\s]+:[^@/\s]+@"),
+)
+
+
+def _sanitize_error_message(exc: Exception, max_len: int = 300) -> str:
+    """Return a concise, secret-free error message safe for API responses and job logs."""
+    msg = str(exc) or type(exc).__name__
+    for pattern in _SECRET_PATTERNS:
+        msg = pattern.sub("[REDACTED]", msg)
+    return msg[:max_len]
+
+
 def _run_background_ingestion(job_id: str, path: Path) -> None:
     _update_ingestion_job(job_id, job_status="RUNNING")
     try:
@@ -140,7 +210,7 @@ def _run_background_ingestion(job_id: str, path: Path) -> None:
         _update_ingestion_job(
             job_id,
             job_status="FAILED",
-            error_message=f"{type(exc).__name__}: {str(exc)[:300]}",
+            error_message=f"{type(exc).__name__}: {_sanitize_error_message(exc)}",
         )
 
 
@@ -196,11 +266,87 @@ def query_policy(
                 "role": current_user.role.value,
             },
         )
-    except (RuntimeError, ServiceUnavailable) as exc:
+    except (RuntimeError, ServiceUnavailable, Neo4jError) as exc:
         logger.exception("Policy retrieval service is unavailable")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Policy retrieval service is unavailable",
+            detail=f"Policy retrieval service is unavailable: {_sanitize_error_message(exc)}",
+        ) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during policy retrieval")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Policy retrieval failed ({type(exc).__name__}): {_sanitize_error_message(exc)}",
+        ) from exc
+    return PolicyQueryResponse(
+        status=PolicyQueryStatus(result["status"]),
+        answer=result["answer"],
+        sources=result["sources"],
+        advisory=True,
+        retrieval_mode=result.get("retrieval_mode", "hybrid"),
+        partial_retrieval=bool(result.get("partial_retrieval", False)),
+        diagnostics=result.get("diagnostics") or {},
+    )
+
+
+@router.post(
+    "/agent/policy/query/multimodal",
+    response_model=PolicyQueryResponse,
+    tags=["agent-policy"],
+)
+async def query_policy_multimodal(
+    query: str = Form(""),
+    top_k: int = Form(5),
+    image: UploadFile | None = File(None),
+    current_user: AuthContext = Depends(require_roles(POLICY_QUERY_ROLES)),
+) -> PolicyQueryResponse:
+    """Return advisory policy retrieval from text, image, or text + image."""
+    if top_k < 1 or top_k > 50:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="top_k must be between 1 and 50.",
+        )
+    trimmed_query = query.strip()
+    if len(trimmed_query) > 4000:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Query must not exceed 4000 characters.",
+        )
+    if not trimmed_query and image is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Provide a question, an image, or both.",
+        )
+
+    image_bytes: bytes | None = None
+    image_mime_type: str | None = None
+    if image is not None:
+        image_bytes, image_mime_type = await _validate_and_read_query_image(image)
+
+    _validate_knowledge_configuration()
+    try:
+        result = await run_in_threadpool(
+            PolicyKnowledgeService.query_multimodal,
+            trimmed_query,
+            image_bytes,
+            image_mime_type,
+            top_k,
+            {
+                "user_id": current_user.user_id,
+                "role": current_user.role.value,
+            },
+        )
+    except (RuntimeError, ServiceUnavailable, Neo4jError) as exc:
+        logger.exception("Multimodal policy retrieval service is unavailable")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Policy retrieval service is unavailable: {_sanitize_error_message(exc)}",
+        ) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during multimodal policy retrieval")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Policy retrieval failed ({type(exc).__name__}): {_sanitize_error_message(exc)}",
         ) from exc
     return PolicyQueryResponse(
         status=PolicyQueryStatus(result["status"]),
@@ -232,19 +378,27 @@ async def ingest_policy_document(
     try:
         result = await run_in_threadpool(PolicyKnowledgeService.ingest_file, path)
     except ValueError as exc:
-        _update_ingestion_job(job_id, job_status="FAILED", error_message=str(exc)[:300])
+        safe_msg = _sanitize_error_message(exc)
+        _update_ingestion_job(job_id, job_status="FAILED", error_message=safe_msg)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
+            detail=safe_msg,
         ) from exc
-    except (RuntimeError, ServiceUnavailable) as exc:
-        _update_ingestion_job(
-            job_id, job_status="FAILED", error_message=f"{type(exc).__name__}: {str(exc)[:300]}"
-        )
+    except (RuntimeError, ServiceUnavailable, Neo4jError) as exc:
+        safe_msg = f"{type(exc).__name__}: {_sanitize_error_message(exc)}"
+        _update_ingestion_job(job_id, job_status="FAILED", error_message=safe_msg)
         logger.exception("Policy ingestion service is unavailable")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Policy ingestion service is unavailable",
+            detail=f"Policy ingestion service is unavailable: {_sanitize_error_message(exc)}",
+        ) from exc
+    except Exception as exc:
+        safe_msg = f"{type(exc).__name__}: {_sanitize_error_message(exc)}"
+        _update_ingestion_job(job_id, job_status="FAILED", error_message=safe_msg)
+        logger.exception("Unexpected error during policy ingestion")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Policy ingestion failed: {safe_msg}",
         ) from exc
 
     _update_ingestion_job(
@@ -276,10 +430,17 @@ async def ingest_policy_document_async(
     """Queue a policy document ingestion job without blocking the request thread."""
     _validate_knowledge_configuration()
     original_filename, suffix, content = await _validate_and_read_upload(file)
-    stored_filename, path = _save_policy_upload(original_filename, suffix, content)
-    job_id = f"ING-{uuid4().hex[:12].upper()}"
-    _create_ingestion_job(job_id, original_filename, stored_filename, current_user.user_id, "QUEUED")
-    background_tasks.add_task(_run_background_ingestion, job_id, path)
+    try:
+        stored_filename, path = _save_policy_upload(original_filename, suffix, content)
+        job_id = f"ING-{uuid4().hex[:12].upper()}"
+        _create_ingestion_job(job_id, original_filename, stored_filename, current_user.user_id, "QUEUED")
+        background_tasks.add_task(_run_background_ingestion, job_id, path)
+    except Exception as exc:
+        logger.exception("Failed to queue policy ingestion job for %s", original_filename)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to queue policy ingestion: {_sanitize_error_message(exc)}",
+        ) from exc
     now = datetime.now(timezone.utc).isoformat()
     return PolicyIngestionJob(
         job_id=job_id,

@@ -21,9 +21,41 @@ function getBearerToken(): string | null {
   return fromEnv ? String(fromEnv).trim() : null;
 }
 
+let pendingDevTokenPromise: Promise<string | null> | null = null;
+
+async function obtainDevToken(): Promise<string | null> {
+  if (pendingDevTokenPromise) {
+    return pendingDevTokenPromise;
+  }
+  pendingDevTokenPromise = (async () => {
+    try {
+      const res = await fetch(`${BASE_URL}/api/v1/auth/dev-token`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        return null;
+      }
+      const data = (await res.json()) as { access_token?: string };
+      if (typeof data?.access_token === 'string' && data.access_token.trim()) {
+        localStorage.setItem(TOKEN_STORAGE_KEY, data.access_token);
+        return data.access_token;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      pendingDevTokenPromise = null;
+    }
+  })();
+  return pendingDevTokenPromise;
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers ?? {});
-  const token = getBearerToken();
+  let token = getBearerToken();
+  if (!token && !headers.has('Authorization')) {
+    token = await obtainDevToken();
+  }
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
@@ -37,6 +69,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
 
   if (!response.ok) {
+    if (response.status === 401) {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
     let detail = `Request failed (${response.status})`;
     try {
       const body = await response.json();
@@ -68,4 +103,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ query, top_k: topK }),
     }),
+  queryPolicyMultimodal: (
+    query: string,
+    image: File,
+    topK = 5,
+  ): Promise<PolicyQueryResponse> => {
+    const form = new FormData();
+    form.append('query', query);
+    form.append('top_k', String(topK));
+    form.append('image', image);
+    return request<PolicyQueryResponse>('/api/v1/agent/policy/query/multimodal', {
+      method: 'POST',
+      body: form,
+    });
+  },
 };

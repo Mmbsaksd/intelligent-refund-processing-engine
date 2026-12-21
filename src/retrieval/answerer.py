@@ -22,7 +22,7 @@ class RefundAnswerModel:
         self.primary_model = self._build_model(self.primary_provider)
         self.fallback_model: Any | None = None
 
-    def invoke(self, messages: list[tuple[str, str]]) -> Any:
+    def invoke(self, messages: list[Any]) -> Any:
         try:
             return invoke_with_retry(
                 lambda: self.primary_model.invoke(messages),

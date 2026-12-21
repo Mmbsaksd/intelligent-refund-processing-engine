@@ -3,10 +3,15 @@ FastAPI main application with SQLite WAL setup, CORS, and router registration.
 """
 import logging
 import sqlite3
+import sys
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
-from fastapi import FastAPI
+_API_DIR = str(Path(__file__).resolve().parent)
+if _API_DIR not in sys.path:
+    sys.path.insert(0, _API_DIR)
+
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -61,6 +66,18 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Log full traceback to backend terminal and return a safe JSON error."""
+    logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": f"Internal server error ({type(exc).__name__}). Check backend logs for details."
+        },
+    )
 
 # Configure CORS allowlist from BACKEND_CORS_ORIGINS
 cors_origins = [

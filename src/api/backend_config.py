@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     # Runtime environment ('development', 'test', 'production')
     APP_ENV: str = "development"
     SEED_DEMO_DATA: bool = True
+    ALLOW_DEV_AUTO_AUTH: bool = True
 
     # JWT Configuration (loaded automatically from env / .env)
     JWT_SECRET: str = "dev-only-secret-change-in-production"

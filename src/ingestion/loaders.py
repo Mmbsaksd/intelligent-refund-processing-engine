@@ -54,7 +54,10 @@ def load_pdf(path: Path) -> list[SourceRecord]:
 
 def load_docx(path: Path) -> list[SourceRecord]:
     document_id = hashlib.sha256(path.read_bytes()).hexdigest()
-    doc = DocxDocument(path)
+    try:
+        doc = DocxDocument(path)
+    except Exception as exc:
+        raise ValueError(f"Invalid or corrupted DOCX file: {path.name}") from exc
     blocks: list[str] = []
     blocks.extend(p.text for p in doc.paragraphs if p.text.strip())
     for table_index, table in enumerate(doc.tables, start=1):

@@ -4,12 +4,38 @@ Authentication endpoints for JWT token generation.
 from typing import Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
+from backend_config import settings
+from scripts.load_data import DEMO_PASSWORD
 from services.auth_service import AuthService
 from schemas.auth import Token, LoginRequest
 from endpoints.deps import get_current_user
 from schemas.auth import AuthContext
 
 router = APIRouter()
+
+
+@router.post("/auth/dev-token", response_model=Token)
+async def issue_dev_access_token() -> Token:
+    """Issue a signed JWT for local development only. Disabled in production."""
+    env = settings.APP_ENV.strip().lower()
+    if (
+        env in {"production", "prod"}
+        or not settings.SEED_DEMO_DATA
+        or not settings.ALLOW_DEV_AUTO_AUTH
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Local development auto-authentication is disabled.",
+        )
+
+    user = AuthService.authenticate_user("ops_manager", DEMO_PASSWORD)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Local development account is not available.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return AuthService.create_access_token(user)
 
 @router.post("/auth/token", response_model=Token)
 async def login_for_access_token(

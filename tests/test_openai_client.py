@@ -44,7 +44,7 @@ def test_invoke_with_retry_handles_transient_rate_limit_and_timeout() -> None:
         flaky,
         operation="test_op",
         max_retries=3,
-        base_delay=0.1,
+        base_delay=0.5,
         sleep_fn=waits.append,
     )
     assert result == "ok"

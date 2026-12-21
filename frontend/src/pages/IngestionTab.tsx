@@ -46,7 +46,7 @@ export const IngestionTab: React.FC = () => {
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setError(
-          'Authentication required by the ingestion API. Set a valid staff bearer token in localStorage ("refund_engine_access_token") or VITE_API_BEARER_TOKEN.',
+          `Authentication required (${err.detail}). Please retry or check backend development auth settings.`,
         );
       } else {
         setError(err instanceof ApiError ? err.detail : 'Upload failed. Check backend connectivity.');
