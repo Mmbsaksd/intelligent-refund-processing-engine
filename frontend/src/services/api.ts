@@ -1,7 +1,35 @@
-import type { PolicyIngestionJob, PolicyQueryResponse } from '../types/api';
+import type {
+  AuthTokenResponse,
+  AuthUser,
+  PolicyIngestionJob,
+  PolicyQueryResponse,
+  RegisterResponse,
+} from '../types/api';
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
 const TOKEN_STORAGE_KEY = 'refund_engine_access_token';
+
+type UnauthorizedListener = (detail: string) => void;
+let unauthorizedListener: UnauthorizedListener | null = null;
+
+export function setUnauthorizedListener(listener: UnauthorizedListener | null): void {
+  unauthorizedListener = listener;
+}
+
+export function getStoredToken(): string | null {
+  const fromStorage = localStorage.getItem(TOKEN_STORAGE_KEY);
+  if (fromStorage && fromStorage.trim()) return fromStorage.trim();
+  const fromEnv = import.meta.env.VITE_API_BEARER_TOKEN;
+  return fromEnv ? String(fromEnv).trim() : null;
+}
+
+export function setStoredToken(token: string): void {
+  localStorage.setItem(TOKEN_STORAGE_KEY, token);
+}
+
+export function clearStoredToken(): void {
+  localStorage.removeItem(TOKEN_STORAGE_KEY);
+}
 
 export class ApiError extends Error {
   status: number;
@@ -14,72 +42,71 @@ export class ApiError extends Error {
   }
 }
 
-function getBearerToken(): string | null {
-  const fromStorage = localStorage.getItem(TOKEN_STORAGE_KEY);
-  if (fromStorage) return fromStorage;
-  const fromEnv = import.meta.env.VITE_API_BEARER_TOKEN;
-  return fromEnv ? String(fromEnv).trim() : null;
-}
-
-let pendingDevTokenPromise: Promise<string | null> | null = null;
-
-async function obtainDevToken(): Promise<string | null> {
-  if (pendingDevTokenPromise) {
-    return pendingDevTokenPromise;
-  }
-  pendingDevTokenPromise = (async () => {
-    try {
-      const res = await fetch(`${BASE_URL}/api/v1/auth/dev-token`, {
-        method: 'POST',
-      });
-      if (!res.ok) {
-        return null;
-      }
-      const data = (await res.json()) as { access_token?: string };
-      if (typeof data?.access_token === 'string' && data.access_token.trim()) {
-        localStorage.setItem(TOKEN_STORAGE_KEY, data.access_token);
-        return data.access_token;
-      }
-      return null;
-    } catch {
-      return null;
-    } finally {
-      pendingDevTokenPromise = null;
+function extractErrorDetail(body: unknown, fallbackStatus: number): string {
+  if (body && typeof body === 'object' && 'detail' in body) {
+    const detail = (body as { detail: unknown }).detail;
+    if (typeof detail === 'string' && detail.trim()) {
+      return detail;
     }
-  })();
-  return pendingDevTokenPromise;
+    if (Array.isArray(detail) && detail.length > 0) {
+      const messages = detail
+        .map((item) =>
+          item && typeof item === 'object' && 'msg' in item
+            ? String((item as { msg: unknown }).msg)
+            : '',
+        )
+        .filter(Boolean);
+      if (messages.length > 0) {
+        return messages.join('; ');
+      }
+    }
+  }
+  return `Request failed (${fallbackStatus})`;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  init: RequestInit = {},
+  options: { requiresAuth?: boolean } = { requiresAuth: true },
+): Promise<T> {
   const headers = new Headers(init.headers ?? {});
-  let token = getBearerToken();
-  if (!token && !headers.has('Authorization')) {
-    token = await obtainDevToken();
+  const requiresAuth = options.requiresAuth !== false;
+
+  if (requiresAuth) {
+    const token = getStoredToken();
+    if (token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
   }
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
+
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(`${BASE_URL}${path}`, {
-    ...init,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${BASE_URL}${path}`, {
+      ...init,
+      headers,
+    });
+  } catch {
+    throw new ApiError(0, 'Unable to reach the server. Check that the backend is running.');
+  }
 
   if (!response.ok) {
-    if (response.status === 401) {
-      localStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
     let detail = `Request failed (${response.status})`;
     try {
       const body = await response.json();
-      if (typeof body?.detail === 'string') {
-        detail = body.detail;
-      }
+      detail = extractErrorDetail(body, response.status);
     } catch {
       // Keep default HTTP status message
+    }
+
+    if (response.status === 401 && requiresAuth) {
+      clearStoredToken();
+      if (unauthorizedListener) {
+        unauthorizedListener(detail);
+      }
     }
     throw new ApiError(response.status, detail);
   }
@@ -88,6 +115,29 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  login: (username: string, password: string): Promise<AuthTokenResponse> =>
+    request<AuthTokenResponse>(
+      '/api/v1/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      },
+      { requiresAuth: false },
+    ),
+
+  register: (email: string, password: string): Promise<RegisterResponse> =>
+    request<RegisterResponse>(
+      '/api/v1/auth/register',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      },
+      { requiresAuth: false },
+    ),
+
+  getCurrentUser: (): Promise<AuthUser> =>
+    request<AuthUser>('/api/v1/auth/me', { method: 'GET' }),
+
   ingestDocument: (file: File): Promise<PolicyIngestionJob> => {
     const form = new FormData();
     form.append('file', file);
@@ -96,13 +146,16 @@ export const api = {
       body: form,
     });
   },
+
   getIngestionJob: (jobId: string): Promise<PolicyIngestionJob> =>
     request<PolicyIngestionJob>(`/api/v1/policies/jobs/${encodeURIComponent(jobId)}`),
+
   queryPolicy: (query: string, topK = 5): Promise<PolicyQueryResponse> =>
     request<PolicyQueryResponse>('/api/v1/agent/policy/query', {
       method: 'POST',
       body: JSON.stringify({ query, top_k: topK }),
     }),
+
   queryPolicyMultimodal: (
     query: string,
     image: File,

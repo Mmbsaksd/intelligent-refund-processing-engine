@@ -1,15 +1,24 @@
 """
 Authentication endpoints for JWT token generation.
 """
+import sqlite3
 from typing import Dict, Any
+from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from backend_config import settings
+from db.connection import get_db_connection
 from scripts.load_data import DEMO_PASSWORD
 from services.auth_service import AuthService
-from schemas.auth import Token, LoginRequest
+from schemas.auth import (
+    AuthContext,
+    LoginRequest,
+    RegisterRequest,
+    RegisterResponse,
+    Token,
+    UserRole,
+)
 from endpoints.deps import get_current_user
-from schemas.auth import AuthContext
 
 router = APIRouter()
 
@@ -101,6 +110,56 @@ async def login_with_json(
     # Create access token
     token = AuthService.create_access_token(user)
     return token
+
+
+@router.post(
+    "/auth/register",
+    response_model=RegisterResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def register_customer_account(
+    payload: RegisterRequest,
+) -> RegisterResponse:
+    """Register a new public user account with the safe default CUSTOMER role."""
+    email = payload.email
+    user_id = f"USR-CUST-{uuid4().hex[:10].upper()}"
+    password_hash = AuthService.get_password_hash(payload.password)
+
+    conn = get_db_connection()
+    try:
+        existing = conn.execute(
+            "SELECT user_id FROM users WHERE LOWER(username) = LOWER(?)",
+            (email,),
+        ).fetchone()
+        if existing:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists.",
+            )
+
+        conn.execute(
+            """
+            INSERT INTO users (user_id, username, password_hash, role, linked_customer_id, is_active)
+            VALUES (?, ?, ?, ?, NULL, 1)
+            """,
+            (user_id, email, password_hash, UserRole.CUSTOMER.value),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        ) from exc
+    finally:
+        conn.close()
+
+    return RegisterResponse(
+        user_id=user_id,
+        email=email,
+        username=email,
+        role=UserRole.CUSTOMER,
+        message="Account created successfully. Please sign in.",
+    )
 
 @router.get("/auth/me")
 async def get_current_user_info(

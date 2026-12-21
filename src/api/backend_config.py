@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     SEED_DEMO_DATA: bool = True
     ALLOW_DEV_AUTO_AUTH: bool = True
+    DEMO_MODE: bool | None = None
 
     # JWT Configuration (loaded automatically from env / .env)
     JWT_SECRET: str = "dev-only-secret-change-in-production"
@@ -50,6 +51,10 @@ class Settings(BaseSettings):
             if self.SEED_DEMO_DATA:
                 raise RuntimeError(
                     "SEED_DEMO_DATA must be disabled in production."
+                )
+            if self.DEMO_MODE is True:
+                raise RuntimeError(
+                    "DEMO_MODE must be disabled in production."
                 )
             origins = [o.strip() for o in self.BACKEND_CORS_ORIGINS.split(",") if o.strip()]
             if "*" in origins:

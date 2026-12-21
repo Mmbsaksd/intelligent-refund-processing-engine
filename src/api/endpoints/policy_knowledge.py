@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 
 from backend_config import settings as api_settings
 from db.connection import get_db_connection
-from endpoints.deps import require_roles
+from endpoints.deps import require_demo_or_roles
 from schemas.auth import AuthContext, UserRole
 from schemas.policy import (
     PolicyIngestionJob,
@@ -253,7 +253,7 @@ async def _validate_and_read_upload(file: UploadFile) -> tuple[str, str, bytes]:
 )
 def query_policy(
     request: PolicyQueryRequest,
-    current_user: AuthContext = Depends(require_roles(POLICY_QUERY_ROLES)),
+    current_user: AuthContext = Depends(require_demo_or_roles(POLICY_QUERY_ROLES)),
 ) -> PolicyQueryResponse:
     """Return advisory policy retrieval with source citations and diagnostics."""
     _validate_knowledge_configuration()
@@ -298,7 +298,7 @@ async def query_policy_multimodal(
     query: str = Form(""),
     top_k: int = Form(5),
     image: UploadFile | None = File(None),
-    current_user: AuthContext = Depends(require_roles(POLICY_QUERY_ROLES)),
+    current_user: AuthContext = Depends(require_demo_or_roles(POLICY_QUERY_ROLES)),
 ) -> PolicyQueryResponse:
     """Return advisory policy retrieval from text, image, or text + image."""
     if top_k < 1 or top_k > 50:
@@ -367,7 +367,7 @@ async def query_policy_multimodal(
 )
 async def ingest_policy_document(
     file: UploadFile = File(...),
-    current_user: AuthContext = Depends(require_roles(POLICY_INGEST_ROLES)),
+    current_user: AuthContext = Depends(require_demo_or_roles(POLICY_INGEST_ROLES)),
 ) -> PolicyIngestionResponse:
     """Synchronously ingest one policy document using the existing ingestion pipeline."""
     _validate_knowledge_configuration()
@@ -425,7 +425,7 @@ async def ingest_policy_document(
 async def ingest_policy_document_async(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    current_user: AuthContext = Depends(require_roles(POLICY_INGEST_ROLES)),
+    current_user: AuthContext = Depends(require_demo_or_roles(POLICY_INGEST_ROLES)),
 ) -> PolicyIngestionJob:
     """Queue a policy document ingestion job without blocking the request thread."""
     _validate_knowledge_configuration()
@@ -458,7 +458,7 @@ async def ingest_policy_document_async(
     tags=["policy-ingestion"],
 )
 def list_ingestion_jobs(
-    current_user: AuthContext = Depends(require_roles(POLICY_QUERY_ROLES)),
+    current_user: AuthContext = Depends(require_demo_or_roles(POLICY_QUERY_ROLES)),
 ) -> list[PolicyIngestionJob]:
     """Return policy ingestion job history."""
     del current_user
@@ -481,7 +481,7 @@ def list_ingestion_jobs(
 )
 def get_ingestion_job(
     job_id: str,
-    current_user: AuthContext = Depends(require_roles(POLICY_QUERY_ROLES)),
+    current_user: AuthContext = Depends(require_demo_or_roles(POLICY_QUERY_ROLES)),
 ) -> PolicyIngestionJob:
     """Fetch status of a single ingestion job."""
     del current_user
@@ -505,7 +505,7 @@ def get_ingestion_job(
 
 @router.get("/policies/graph/status", tags=["policy-ingestion"])
 def get_graph_status(
-    current_user: AuthContext = Depends(require_roles(POLICY_QUERY_ROLES)),
+    current_user: AuthContext = Depends(require_demo_or_roles(POLICY_QUERY_ROLES)),
 ) -> dict[str, Any]:
     """Read-only Neo4j schema, index, and node/relationship count inspection."""
     del current_user

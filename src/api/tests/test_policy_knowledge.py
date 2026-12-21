@@ -2,6 +2,7 @@ import os
 
 from fastapi.testclient import TestClient
 
+from backend_config import settings as backend_settings
 from endpoints import policy_knowledge
 from main import app
 from services.policy_knowledge_service import PolicyKnowledgeService
@@ -58,7 +59,8 @@ def test_ai_agent_can_query_policy_with_sources(monkeypatch):
     }
 
 
-def test_customers_cannot_query_internal_policy_endpoint():
+def test_customers_cannot_query_internal_policy_endpoint(monkeypatch):
+    monkeypatch.setattr(backend_settings, "DEMO_MODE", False)
     with TestClient(app) as client:
         token = _login(client, "customer_demo")
         response = client.post(
@@ -85,6 +87,7 @@ def test_policy_query_returns_service_unavailable_without_neo4j(monkeypatch):
 
 
 def test_ingestion_is_staff_only_and_returns_ingestion_counts(monkeypatch, tmp_path):
+    monkeypatch.setattr(backend_settings, "DEMO_MODE", False)
     monkeypatch.setattr(policy_knowledge, "POLICY_DOCUMENT_DIR", tmp_path)
     monkeypatch.setattr(
         policy_knowledge,

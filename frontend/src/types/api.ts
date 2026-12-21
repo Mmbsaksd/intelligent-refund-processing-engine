@@ -1,3 +1,24 @@
+export interface AuthTokenResponse {
+  access_token: string;
+  token_type: string;
+  expires_in?: number;
+}
+
+export interface AuthUser {
+  user_id: string;
+  username: string;
+  role: string;
+  linked_customer_id?: string | null;
+}
+
+export interface RegisterResponse {
+  user_id: string;
+  email: string;
+  username: string;
+  role: string;
+  message: string;
+}
+
 export interface PolicyIngestionJob {
   job_id: string;
   filename: string;

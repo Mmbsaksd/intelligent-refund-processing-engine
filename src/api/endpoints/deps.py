@@ -138,6 +138,33 @@ def require_roles(required_roles: List[UserRole]):
     
     return role_checker
 
+
+def is_demo_mode_enabled() -> bool:
+    """Return True only when Demo Mode is explicitly/implicitly active outside production."""
+    env = settings.APP_ENV.strip().lower()
+    if env in {"production", "prod"}:
+        return False
+    if settings.DEMO_MODE is not None:
+        return bool(settings.DEMO_MODE)
+    return bool(settings.SEED_DEMO_DATA)
+
+
+def require_demo_or_roles(required_roles: List[UserRole]):
+    """Allow any authenticated user in Demo Mode (non-production); enforce RBAC otherwise."""
+    async def role_checker(
+        current_user: AuthContext = Depends(get_current_user),
+    ) -> AuthContext:
+        if is_demo_mode_enabled():
+            return current_user
+        if current_user.role not in required_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Role {current_user.role} not authorized for this operation",
+            )
+        return current_user
+
+    return role_checker
+
 def get_payment_for_customer(
     payment_id: str,
     current_user: AuthContext = Depends(get_current_user)
